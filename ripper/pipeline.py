@@ -300,6 +300,8 @@ def compress_mkv(input_mkv, title_name=None, output_dir=None):
         CONFIG["encoder_profile"],
         "--encoder-level",
         CONFIG["encoder_level"],
+        "--enable-hw-decoding",
+        "videotoolbox",
     ]
 
     if is_hq:
