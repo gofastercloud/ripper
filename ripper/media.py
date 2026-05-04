@@ -279,6 +279,62 @@ def probe_media_file(file_path):
     }
 
 
+def select_audio_tracks(mkv_path):
+    """Return 1-based audio track indices for HandBrake, excluding commentary and description tracks.
+
+    Falls back to [1] if ffprobe is unavailable or no matching tracks are found.
+    """
+    ffprobe = CONFIG.get("ffprobe_bin", "")
+    if not ffprobe:
+        return [1]
+
+    langs = set(CONFIG.get("audio_lang", "eng,und").split(","))
+
+    try:
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_streams",
+                "-select_streams",
+                "a",
+                str(mkv_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode != 0:
+            return [1]
+        streams = json.loads(result.stdout).get("streams", [])
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return [1]
+
+    selected = []
+    skipped = []
+    for i, s in enumerate(streams, start=1):
+        lang = s.get("tags", {}).get("language", "und")
+        if lang not in langs:
+            continue
+        title = s.get("tags", {}).get("title", "").lower()
+        disp = s.get("disposition", {})
+        if disp.get("comment", 0) or "commentary" in title:
+            skipped.append(f"track {i} (commentary)")
+            continue
+        if disp.get("visual_impaired", 0) or "description" in title or "descriptive" in title:
+            skipped.append(f"track {i} (audio description)")
+            continue
+        selected.append(i)
+
+    if skipped:
+        state.log.info(f"  Audio: skipped {', '.join(skipped)}")
+
+    return selected if selected else [1]
+
+
 def log_encode_stats(probe_result, raw_size_bytes=None):
     """Log a human-readable summary of the encoded file's media properties.
 

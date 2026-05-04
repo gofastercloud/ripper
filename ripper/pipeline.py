@@ -318,9 +318,6 @@ def compress_mkv(input_mkv, title_name=None, output_dir=None):
             "--non-anamorphic",
             "--crop",
             "0:0:0:0",
-            "--audio-lang-list",
-            CONFIG.get("audio_lang", "eng,und"),
-            "--all-audio",
             "--audio-fallback",
             "aac",
             "--subtitle-lang-list",
@@ -330,13 +327,39 @@ def compress_mkv(input_mkv, title_name=None, output_dir=None):
         ]
     )
 
+    # Select non-commentary, non-description audio tracks via ffprobe; fall back to track 1.
+    audio_tracks = select_audio_tracks(input_mkv)
+    main_track = audio_tracks[0]
+    n = len(audio_tracks)
     audio_mode = CONFIG.get("audio_mode", "copy,aac")
+
     if audio_mode == "aac":
-        cmd.extend(["--aencoder", "aac", "--mixdown", "stereo"])
-    elif is_hq:
-        cmd.extend(["--aencoder", "copy,aac", "--mixdown", "none,stereo"])
+        # AAC-only mode: encode main track as stereo AAC
+        cmd.extend(
+            [
+                "--audio",
+                str(main_track),
+                "--aencoder",
+                "aac",
+                "--mixdown",
+                "stereo",
+            ]
+        )
     else:
-        cmd.extend(["--aencoder", "copy,aac", "--mixdown", "none,stereo", "--ab", "0,160"])
+        # Copy all non-commentary tracks + AAC stereo downmix of main track
+        copy_spec = ",".join(str(t) for t in audio_tracks)
+        cmd.extend(
+            [
+                "--audio",
+                f"{copy_spec},{main_track}",
+                "--aencoder",
+                ",".join(["copy"] * n + ["aac"]),
+                "--mixdown",
+                ",".join(["none"] * n + ["stereo"]),
+            ]
+        )
+        if not is_hq:
+            cmd.extend(["--ab", ",".join(["0"] * n + ["160"])])
 
     if CONFIG.get("deinterlace"):
         cmd.extend(["--comb-detect", "--decomb"])
