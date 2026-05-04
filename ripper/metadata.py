@@ -1043,6 +1043,7 @@ def write_episode_nfo(episode_info, dest_path, show_title, season_num, episode_n
         f"  <episode>{episode_num}</episode>",
         f"  <plot>{esc(ep_plot)}</plot>",
         f"  <aired>{esc(ep_aired)}</aired>",
+        f"  <year>{esc(ep_aired[:4]) if ep_aired else ''}</year>",
         "</episodedetails>",
     ]
     nfo_path.write_text("\n".join(lines), encoding="utf-8")
