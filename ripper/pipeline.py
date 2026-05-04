@@ -132,6 +132,7 @@ def rip_disc(title_name=None):
     auto_tune_for_source(source_info)
 
     titles = {}
+    streams = {}  # streams[tid][stream_id][attr_id] = value
     for line in scan.stdout.splitlines():
         if line.startswith("TINFO:"):
             match = re.match(r'TINFO:(\d+),(\d+),\d+,"?(.*?)"?$', line)
@@ -142,6 +143,12 @@ def rip_disc(title_name=None):
                 if tid not in titles:
                     titles[tid] = {}
                 titles[tid][attr_id] = value
+        elif line.startswith("SINFO:"):
+            match = re.match(r'SINFO:(\d+),(\d+),(\d+),\d+,"?(.*?)"?$', line)
+            if match:
+                tid, sid, attr_id, value = match.groups()
+                tid, sid, attr_id = int(tid), int(sid), int(attr_id)
+                streams.setdefault(tid, {}).setdefault(sid, {})[attr_id] = value
 
     if not titles:
         state.log.error("No titles found on disc.")
@@ -183,6 +190,17 @@ def rip_disc(title_name=None):
     best_title, best_duration = max(filtered, key=lambda c: c[1])
 
     state.log.info(f"Selected title {best_title} ({best_duration // 60} min)")
+
+    # Log audio tracks found on the selected title so missing lossless is visible
+    title_streams = streams.get(best_title, {})
+    audio_streams = [s for s in title_streams.values() if s.get(1) == "Audio"]
+    if audio_streams:
+        for s in audio_streams:
+            lang = s.get(2, "?")
+            codec = s.get(3, "?")
+            state.log.info(f"  Audio track: {codec} ({lang})")
+    else:
+        state.log.info("  Audio tracks: (none detected in scan)")
 
     state.log.info(f"Ripping to: {rip_out}")
     start_time = time.time()
