@@ -20,6 +20,7 @@ from ripper.helpers import (
     run_cmd,
     run_cmd_progress,
     sanitize_filename,
+    sync_media,
 )
 from ripper.jellyfin import jellyfin_scan_library
 from ripper.media import (
