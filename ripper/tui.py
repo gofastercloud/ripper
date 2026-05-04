@@ -54,7 +54,7 @@ def poster_to_ascii(poster_path, width=None, height=None):
             width = max(panel_width, 20)
             height = max(panel_height * 2, 30)
 
-        url = f"https://image.tmdb.org/t/p/w342{poster_path}"
+        url = f"https://image.tmdb.org/t/p/w500{poster_path}"
         req = urllib.request.Request(url, headers={"User-Agent": "ripper/1.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             img_data = resp.read()
@@ -87,6 +87,7 @@ def poster_to_ascii(poster_path, width=None, height=None):
 # TUI
 # ============================================================================
 
+
 class RipperTUI:
     """Live terminal UI using rich."""
 
@@ -106,9 +107,9 @@ class RipperTUI:
         self.encode_eta = ""
         self.encode_task = ""
 
-        self.episodes = []
-        self.current_rip_ep = None
-        self.current_encode_ep = None
+        # Queue: key → {"label": str, "status": str}
+        # Insertion order preserved (Python 3.7+). Lock covers all mutations.
+        self._queue = {}
 
         self.poster_art = None
         self._poster_panel = None
@@ -116,10 +117,15 @@ class RipperTUI:
         self.disc_start_time = None
         self._disc_eta_str = ""
         self._last_eta_update = 0.0
+        self._disc_status = ""
+        self._watch_mode = False
+        self._paused = False
 
         self._log_lines = []
-        self._max_log = 8
-        self._lock = threading.Lock()
+        self._max_log = 12
+        self._lock = (
+            threading.RLock()
+        )  # RLock: set_metadata/set_disc_status hold lock then call _refresh
 
     def start(self):
         """Start the live display and suppress the stdout log handler."""
@@ -148,23 +154,25 @@ class RipperTUI:
         with self._lock:
             self._log_lines.append(msg)
             if len(self._log_lines) > self._max_log:
-                self._log_lines = self._log_lines[-self._max_log:]
+                self._log_lines = self._log_lines[-self._max_log :]
         self._refresh()
 
-    def set_metadata(self, title, year=None, media_type="movie",
-                     source_format="", encoder_mode=""):
-        self.title = title
-        self.year = year or ""
-        self.media_type = media_type
-        self.source_format = source_format
-        self.encoder_mode = encoder_mode
+    def set_metadata(self, title, year=None, media_type="movie", source_format="", encoder_mode=""):
+        with self._lock:
+            self.title = title
+            self.year = year or ""
+            self.media_type = media_type
+            self.source_format = source_format
+            self.encoder_mode = encoder_mode
         self._refresh()
 
     def set_poster(self, poster_renderable):
         self.poster_art = poster_renderable
         self._poster_panel = Panel(
-            poster_renderable, title="[dim]Poster[/]",
-            box=box.ROUNDED, style="dim",
+            poster_renderable,
+            title="[dim]Poster[/]",
+            box=box.ROUNDED,
+            style="dim",
         )
         self._refresh()
 
@@ -173,27 +181,85 @@ class RipperTUI:
         self._disc_eta_str = ""
         self._last_eta_update = 0.0
 
+    # ------------------------------------------------------------------
+    # Queue management (thread-safe via self._lock)
+    # ------------------------------------------------------------------
+
+    def add_queue_item(self, key, label, status="pending"):
+        with self._lock:
+            self._queue[key] = {"label": label, "status": status}
+        self._refresh()
+
+    def update_queue_item(self, key, status):
+        with self._lock:
+            if key in self._queue:
+                self._queue[key]["status"] = status
+        self._refresh()
+
+    def clear_queue(self):
+        with self._lock:
+            self._queue.clear()
+        self._refresh()
+
+    def set_disc_status(self, status, title=None):
+        with self._lock:
+            self._disc_status = status
+            if title:
+                self.title = title
+        self._refresh()
+
+    def set_watch_mode(self, enabled):
+        self._watch_mode = enabled
+        self._refresh()
+
+    def pause(self):
+        """Suppress TUI refresh (e.g. during interactive prompts)."""
+        self._paused = True
+
+    def resume(self):
+        """Re-enable TUI refresh after a pause."""
+        self._paused = False
+        self._refresh()
+
+    # ------------------------------------------------------------------
+    # Progress updates
+    # ------------------------------------------------------------------
+
+    def update_rip(self, pct, task=""):
+        self.rip_pct = pct
+        if task:
+            self.rip_task = task
+        self._refresh()
+
+    def update_encode(self, pct, eta="", task=""):
+        self.encode_pct = pct
+        self.encode_eta = eta
+        if task:
+            self.encode_task = task
+        self._refresh()
+
+    # ------------------------------------------------------------------
+    # Internal rendering
+    # ------------------------------------------------------------------
+
     def _disc_overall_pct(self):
-        if self.episodes:
-            n = len(self.episodes)
-            if n == 0:
-                return 0.0
+        with self._lock:
+            items = list(self._queue.values())
+        if items:
+            n = len(items)
             completed = 0.0
-            for ep in self.episodes:
-                if ep["status"] == "done":
-                    completed += 2.0
-                elif ep["status"] == "failed":
-                    completed += 2.0
-                elif ep["status"] == "encoding":
+            for item in items:
+                s = item["status"]
+                if s in ("done", "failed"):
+                    completed += 4.0
+                elif s == "encoding":
+                    completed += 1.0 + 3.0 * self.encode_pct / 100.0
+                elif s == "ripped":
                     completed += 1.0
-                    completed += self.encode_pct / 100.0
-                elif ep["status"] == "ripped":
-                    completed += 1.0
-                elif ep["status"] == "ripping":
+                elif s == "ripping":
                     completed += self.rip_pct / 100.0
-            return (completed / (n * 2.0)) * 100.0
-        else:
-            return self.rip_pct * 0.5 + self.encode_pct * 0.5
+            return (completed / (n * 4.0)) * 100.0
+        return self.rip_pct * 0.25 + self.encode_pct * 0.75
 
     def _format_duration(self, seconds):
         if seconds < 60:
@@ -213,10 +279,9 @@ class RipperTUI:
         elapsed = now - self.disc_start_time
         if elapsed < 5:
             return ""
-
         if now - self._last_eta_update >= 30 or not self._disc_eta_str:
             pct = self._disc_overall_pct()
-            if pct > 0.5:
+            if pct > 2.0 and elapsed >= 10:
                 remaining = elapsed * (100.0 - pct) / pct
                 self._disc_eta_str = self._format_duration(remaining)
             else:
@@ -224,39 +289,14 @@ class RipperTUI:
             self._last_eta_update = now
         return self._disc_eta_str
 
-    def set_episodes(self, episodes):
-        self.episodes = [
-            {"num": num, "name": name, "status": "pending"}
-            for num, name in episodes
-        ]
-        self._refresh()
-
-    def set_episode_status(self, ep_num, status_val):
-        for ep in self.episodes:
-            if ep["num"] == ep_num:
-                ep["status"] = status_val
-                break
-        self._refresh()
-
-    def update_rip(self, pct, task=""):
-        self.rip_pct = pct
-        if task:
-            self.rip_task = task
-        self._refresh()
-
-    def update_encode(self, pct, eta="", task=""):
-        self.encode_pct = pct
-        self.encode_eta = eta
-        if task:
-            self.encode_task = task
-        self._refresh()
-
     def _refresh(self):
-        if self.live and self.enabled:
+        if self.live and self.enabled and not self._paused:
             try:
                 self.live.update(self._render())
-            except Exception:
-                pass
+            except Exception as exc:
+                self.stop()
+                if state.log:
+                    state.log.warning(f"TUI render error (falling back to console): {exc}")
 
     def _render(self):
         layout = Layout()
@@ -268,20 +308,27 @@ class RipperTUI:
 
         year_str = f" ({self.year})" if self.year else ""
         type_badge = f"[bold cyan]{self.media_type.upper()}[/]"
+        watch_badge = "  [bold magenta]WATCH[/]" if self._watch_mode else ""
         source_badge = f"[dim]{self.source_format}[/]" if self.source_format else ""
         enc_badge = f"[dim]{self.encoder_mode}[/]" if self.encoder_mode else ""
-        header_text = f" {type_badge}  [bold white]{self.title}{year_str}[/]  {source_badge}  {enc_badge}"
+        disc_badge = f"  [dim]{self._disc_status}[/]" if self._disc_status else ""
+        header_text = (
+            f" {type_badge}{watch_badge}  [bold white]{self.title}{year_str}[/]"
+            f"  {source_badge}  {enc_badge}{disc_badge}"
+        )
         layout["header"].update(Panel(header_text, box=box.HEAVY, style="blue"))
 
+        with self._lock:
+            has_queue = bool(self._queue)
+
         if self._poster_panel:
-            poster_panel = self._poster_panel
-            if self.episodes:
+            if has_queue:
                 layout["body"].split_row(
                     Layout(name="poster", ratio=1),
                     Layout(name="progress", ratio=1),
                     Layout(name="queue", ratio=1),
                 )
-                layout["body"]["poster"].update(poster_panel)
+                layout["body"]["poster"].update(self._poster_panel)
                 layout["body"]["progress"].update(self._render_progress())
                 layout["body"]["queue"].update(self._render_queue())
             else:
@@ -289,9 +336,9 @@ class RipperTUI:
                     Layout(name="poster", ratio=1),
                     Layout(name="progress", ratio=2),
                 )
-                layout["body"]["poster"].update(poster_panel)
+                layout["body"]["poster"].update(self._poster_panel)
                 layout["body"]["progress"].update(self._render_progress())
-        elif self.episodes:
+        elif has_queue:
             layout["body"].split_row(
                 Layout(name="progress", ratio=1),
                 Layout(name="queue", ratio=1),
@@ -302,7 +349,11 @@ class RipperTUI:
             layout["body"].update(self._render_progress())
 
         with self._lock:
-            log_text = "\n".join(self._log_lines[-self._max_log:]) if self._log_lines else "[dim]Waiting...[/]"
+            log_text = (
+                "\n".join(self._log_lines[-self._max_log :])
+                if self._log_lines
+                else "[dim]Waiting...[/]"
+            )
         layout["log"].update(Panel(log_text, title="[dim]Log[/]", box=box.ROUNDED, style="dim"))
 
         return layout
@@ -317,9 +368,14 @@ class RipperTUI:
             disc_eta = self._get_disc_eta()
             overall_pct = self._disc_overall_pct()
             if disc_eta:
-                table.add_row(f"[bold magenta]DISC[/]  [bold]{overall_pct:4.0f}%[/]  elapsed {elapsed_str}  ·  [bold]~{disc_eta} remaining[/]")
+                table.add_row(
+                    f"[bold magenta]DISC[/]  [bold]{overall_pct:4.0f}%[/]"
+                    f"  elapsed {elapsed_str}  ·  [bold]~{disc_eta} remaining[/]"
+                )
             else:
-                table.add_row(f"[bold magenta]DISC[/]  [bold]{overall_pct:4.0f}%[/]  elapsed {elapsed_str}")
+                table.add_row(
+                    f"[bold magenta]DISC[/]  [bold]{overall_pct:4.0f}%[/]  elapsed {elapsed_str}"
+                )
             table.add_row("")
 
         rip_bar = self._bar_string(self.rip_pct, "green")
@@ -338,29 +394,31 @@ class RipperTUI:
 
     def _render_queue(self):
         table = Table(box=box.SIMPLE, expand=True, show_header=True)
-        table.add_column("#", style="dim", width=4)
-        table.add_column("Episode", ratio=1)
+        table.add_column("Item", ratio=1)
         table.add_column("Status", width=10, justify="right")
 
         status_styles = {
-            "pending":  "[dim]waiting[/]",
-            "ripping":  "[bold green]ripping[/]",
-            "ripped":   "[green]ripped[/]",
+            "pending": "[dim]waiting[/]",
+            "ripping": "[bold green]ripping[/]",
+            "ripped": "[green]ripped[/]",
             "encoding": "[bold yellow]encoding[/]",
-            "done":     "[bold blue]done[/]",
-            "failed":   "[bold red]FAILED[/]",
+            "done": "[bold blue]done[/]",
+            "failed": "[bold red]FAILED[/]",
         }
 
-        for ep in self.episodes:
-            num_str = f"E{ep['num']:02d}"
-            name = ep["name"] or f"Episode {ep['num']}"
-            status_val = status_styles.get(ep["status"], ep["status"])
-            table.add_row(num_str, name, status_val)
+        with self._lock:
+            items = list(self._queue.items())
+        for key, item in items:
+            label = item["label"] or key
+            status_val = status_styles.get(item["status"], item["status"])
+            table.add_row(label, status_val)
 
-        return Panel(table, title="[bold]Episodes[/]", box=box.ROUNDED)
+        return Panel(table, title="[bold]Queue[/]", box=box.ROUNDED)
 
     @staticmethod
-    def _bar_string(pct, color, width=30):
+    def _bar_string(pct, color, width=None):
+        if width is None:
+            width = max(20, os.get_terminal_size(fallback=(80, 24)).columns // 4)
         filled = int(width * pct / 100)
         empty = width - filled
         return f"[{color}]{'━' * filled}[/][dim]{'─' * empty}[/]"
@@ -370,8 +428,10 @@ class RipperTUI:
 # LOGGING
 # ============================================================================
 
+
 class _TUILogHandler(logging.Handler):
     """Routes log messages to the TUI when active."""
+
     def emit(self, record):
         if state.tui and state.tui.enabled:
             msg = record.getMessage().strip()
@@ -387,7 +447,7 @@ def setup_logging():
     log_dir = Path(CONFIG["log_dir"])
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
-        log_file = log_dir / f"pipeline_{datetime.now():%Y%m%d_%H%M%S}.log"
+        log_file = log_dir / f"pipeline_{datetime.now():%Y%m%d_%H%M%S_%f}.log"
         handlers.append(logging.FileHandler(log_file))
     except OSError:
         pass
