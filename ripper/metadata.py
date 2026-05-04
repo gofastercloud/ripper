@@ -17,6 +17,7 @@ CONFIG = state.CONFIG
 # DISC LABEL DETECTION
 # ============================================================================
 
+
 def extract_disc_label():
     """Extract the disc volume label from MakeMKV's robot-mode output."""
     from ripper.helpers import run_cmd
@@ -65,10 +66,10 @@ def clean_disc_label(raw_label):
     disc_num = None
 
     season_patterns = [
-        r'_?S(\d{1,2})_?(?:D|DISC|DISK)?_?(\d+)?',
-        r'_?SEASON_?(\d{1,2})_?(?:D|DISC|DISK)?_?(\d+)?',
-        r'_?COMPLETE_?SERIES',
-        r'_?SERIES_?(\d{1,2})',
+        r"_?S(\d{1,2})_?(?:D|DISC|DISK)?_?(\d+)?",
+        r"_?SEASON_?(\d{1,2})_?(?:D|DISC|DISK)?_?(\d+)?",
+        r"_?COMPLETE_?SERIES",
+        r"_?SERIES_?(\d{1,2})",
     ]
     for pattern in season_patterns:
         match = re.search(pattern, label, re.IGNORECASE)
@@ -78,46 +79,48 @@ def clean_disc_label(raw_label):
                 season_num = int(groups[0])
             if len(groups) > 1 and groups[1] and groups[1].isdigit():
                 disc_num = int(groups[1])
-            label = re.sub(pattern, '', label, flags=re.IGNORECASE)
+            label = re.sub(pattern, "", label, flags=re.IGNORECASE)
             break
 
     if disc_num is None:
-        disc_match = re.search(r'_?(?:DISC|DISK|D)_?(\d+)', label, re.IGNORECASE)
+        disc_match = re.search(r"_?(?:DISC|DISK|D)_?(\d+)", label, re.IGNORECASE)
         if disc_match:
             disc_num = int(disc_match.group(1))
-            label = re.sub(r'_?(?:DISC|DISK|D)_?\d+', '', label, flags=re.IGNORECASE)
+            label = re.sub(r"_?(?:DISC|DISK|D)_?\d+", "", label, flags=re.IGNORECASE)
 
     strip_patterns = [
-        r'[_\s]4K[_\s]?UHD',
-        r'[_\s]UHD\b',
-        r'[_\s]BLU[_\s]?RAY',
-        r'[_\s]BLURAY',
-        r'[_\s]BD[_\s]?\d*$',
-        r'[_\s]FPL[_\s]\d+',
-        r'[_\s]CEE?$',
-        r'[_\s]USA?$',
-        r'[_\s]GBR?$',
-        r'[_\s]EUR?$',
-        r'[_\s]REG[_\s]?[A-C]',
-        r'[_\s]DVD\d?$',
-        r'[_\s]COMPLETE[_\s]?SERIES',
+        r"[_\s]4K[_\s]?UHD",
+        r"[_\s]UHD\b",
+        r"[_\s]BLU[_\s]?RAY",
+        r"[_\s]BLURAY",
+        r"[_\s]BD[_\s]?\d*$",
+        r"[_\s]FPL[_\s]\d+",
+        r"[_\s]CEE?$",
+        r"[_\s]USA?$",
+        r"[_\s]GBR?$",
+        r"[_\s]EUR?$",
+        r"[_\s]REG[_\s]?[A-C]",
+        r"[_\s]DVD\d?$",
+        r"[_\s]COMPLETE[_\s]?SERIES",
     ]
     for pattern in strip_patterns:
-        label = re.sub(pattern, '', label, flags=re.IGNORECASE)
+        label = re.sub(pattern, "", label, flags=re.IGNORECASE)
 
-    stripped = re.sub(r'\d+$', '', label).strip('_').strip()
+    stripped = re.sub(r"\d+$", "", label).strip("_").strip()
     if stripped and len(stripped) >= 3:
-        trailing = label[len(stripped):].strip('_').strip()
-        if trailing and not re.match(r'^(19|20)\d{2}$', trailing):
+        trailing = label[len(stripped) :].strip("_").strip()
+        if trailing and not re.match(r"^(19|20)\d{2}$", trailing):
             label = stripped
 
-    label = label.replace('_', ' ')
-    label = re.sub(r'\s+', ' ', label).strip()
+    label = label.replace("_", " ")
+    label = re.sub(r"\s+", " ", label).strip()
     label = label.title()
 
     state.log.info(f"  Cleaned label: {label}")
     if season_num is not None:
-        state.log.info(f"  Detected season: {season_num}" + (f", disc {disc_num}" if disc_num else ""))
+        state.log.info(
+            f"  Detected season: {season_num}" + (f", disc {disc_num}" if disc_num else "")
+        )
 
     return label, season_num, disc_num
 
@@ -126,13 +129,36 @@ def clean_disc_label(raw_label):
 # TMDb API
 # ============================================================================
 
-def tmdb_search(query):
+
+def _score_movie_result(result, year=None):
+    """Score a TMDb movie search result. Higher is better."""
+    score = result.get("popularity", 0.0) or 0.0
+    if year:
+        release_date = result.get("release_date", "")
+        result_year = release_date[:4] if release_date else None
+        if result_year and result_year.isdigit() and str(year).isdigit():
+            score -= 10 * abs(int(result_year) - int(year))
+    return score
+
+
+def _score_tv_result(result, year=None):
+    """Score a TMDb TV search result. Higher is better."""
+    score = result.get("popularity", 0.0) or 0.0
+    if year:
+        first_air = result.get("first_air_date", "")
+        result_year = first_air[:4] if first_air else None
+        if result_year and result_year.isdigit() and str(year).isdigit():
+            score -= 10 * abs(int(result_year) - int(year))
+    return score
+
+
+def tmdb_search(query, year=None):
     """Search TMDb for a movie. Returns metadata dict or None."""
     api_key = CONFIG["tmdb_api_key"]
     if not api_key:
         state.log.warning("No TMDb API key set. Skipping metadata lookup.")
         state.log.warning("Get a free key: https://www.themoviedb.org/settings/api")
-        state.log.warning("Then: export TMDB_API_KEY=\"your_key\"")
+        state.log.warning('Then: export TMDB_API_KEY="your_key"')
         return None
 
     encoded_query = urllib.parse.quote(query)
@@ -156,7 +182,7 @@ def tmdb_search(query):
         state.log.warning(f"  No TMDb results for '{query}'")
         return None
 
-    hit = results[0]
+    hit = max(results, key=lambda r: _score_movie_result(r, year))
     release_date = hit.get("release_date", "")
     year = release_date[:4] if release_date else None
 
@@ -277,17 +303,11 @@ def tmdb_fetch_details(metadata):
     metadata["backdrop_path"] = data.get("backdrop_path")
 
     credits = data.get("credits", {})
-    directors = [
-        p["name"] for p in credits.get("crew", [])
-        if p.get("job") == "Director"
-    ]
+    directors = [p["name"] for p in credits.get("crew", []) if p.get("job") == "Director"]
     metadata["directors"] = directors
 
     cast_list = credits.get("cast", [])[:15]
-    metadata["cast"] = [
-        {"name": a["name"], "role": a.get("character", "")}
-        for a in cast_list
-    ]
+    metadata["cast"] = [{"name": a["name"], "role": a.get("character", "")} for a in cast_list]
 
     release_dates = data.get("release_dates", {}).get("results", [])
     for country in release_dates:
@@ -312,7 +332,7 @@ def tmdb_fetch_details(metadata):
     return metadata
 
 
-def tmdb_search_tv(query):
+def tmdb_search_tv(query, year=None):
     """Search TMDb for a TV show. Returns metadata dict or None."""
     api_key = CONFIG["tmdb_api_key"]
     if not api_key:
@@ -339,7 +359,7 @@ def tmdb_search_tv(query):
         state.log.warning(f"  No TMDb TV results for '{query}'")
         return None
 
-    hit = results[0]
+    hit = max(results, key=lambda r: _score_tv_result(r, year))
     first_air = hit.get("first_air_date", "")
     year = first_air[:4] if first_air else None
 
@@ -418,10 +438,7 @@ def tmdb_fetch_tv_details(metadata):
 
     credits = data.get("credits", {})
     cast_list = credits.get("cast", [])[:15]
-    metadata["cast"] = [
-        {"name": a["name"], "role": a.get("character", "")}
-        for a in cast_list
-    ]
+    metadata["cast"] = [{"name": a["name"], "role": a.get("character", "")} for a in cast_list]
 
     creators = data.get("created_by", [])
     metadata["directors"] = [c["name"] for c in creators]
@@ -443,16 +460,17 @@ def tmdb_fetch_tv_details(metadata):
 
 
 def tmdb_get_season_episodes(tmdb_id, season_num):
-    """Fetch episode list for a specific season from TMDb."""
+    """Fetch episode list for a specific season from TMDb, with disk cache."""
     api_key = CONFIG["tmdb_api_key"]
     if not api_key or not tmdb_id:
         return []
 
-    url = (
-        f"https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season_num}"
-        f"?api_key={api_key}"
-    )
+    cache_key = f"episodes|{tmdb_id}|{season_num}"
+    cache = load_metadata_cache()
+    if cache_key in cache:
+        return cache[cache_key]
 
+    url = f"https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season_num}?api_key={api_key}"
     try:
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -461,8 +479,7 @@ def tmdb_get_season_episodes(tmdb_id, season_num):
         state.log.warning(f"  TMDb season fetch failed: {e}")
         return []
 
-    episodes = data.get("episodes", [])
-    return [
+    episodes = [
         {
             "episode_number": ep.get("episode_number"),
             "name": ep.get("name", ""),
@@ -471,13 +488,17 @@ def tmdb_get_season_episodes(tmdb_id, season_num):
             "runtime": ep.get("runtime"),
             "still_path": ep.get("still_path"),
         }
-        for ep in episodes
+        for ep in data.get("episodes", [])
     ]
+    cache[cache_key] = episodes
+    save_metadata_cache(cache)
+    return episodes
 
 
 # ============================================================================
 # METADATA CACHE
 # ============================================================================
+
 
 def load_metadata_cache():
     """Load the persistent metadata cache from disk."""
@@ -525,7 +546,9 @@ def get_disc_start_episode(title: str, season: int, disc_num: int) -> int | None
     for d in range(1, disc_num):
         count = entry.get(str(d))
         if count is None:
-            state.log.warning(f"  No disc map entry for {key} disc {d} — can't auto-compute start_episode")
+            state.log.warning(
+                f"  No disc map entry for {key} disc {d} — can't auto-compute start_episode"
+            )
             return None
         total += count
     return total + 1
@@ -535,8 +558,10 @@ def get_disc_start_episode(title: str, season: int, disc_num: int) -> int | None
 # MAIN METADATA RESOLUTION
 # ============================================================================
 
-def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
-                      season=None, start_episode=None, disc=None):
+
+def get_disc_metadata(
+    manual_title=None, manual_year=None, media_type=None, season=None, start_episode=None, disc=None
+):
     """
     Main metadata resolution flow:
       1. If --title was given, use that
@@ -553,9 +578,14 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
 
     cache = load_metadata_cache()
     result = {
-        "title": None, "year": None, "media_type": media_type or "auto",
-        "season": season, "start_episode": start_episode, "disc": disc,
-        "metadata": None, "_user_set_type": media_type is not None,
+        "title": None,
+        "year": None,
+        "media_type": media_type or "auto",
+        "season": season,
+        "start_episode": start_episode,
+        "disc": disc,
+        "metadata": None,
+        "_user_set_type": media_type is not None,
     }
 
     if manual_title:
@@ -584,7 +614,7 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
             result["title"] = input("\nEnter the movie/show title: ").strip()
             result["year"] = input("Enter the year (or Enter to skip): ").strip() or None
             mtype = input("Type [m]ovie or [t]v? [m]: ").strip().lower()
-            if mtype.startswith('t'):
+            if mtype.startswith("t"):
                 result["media_type"] = "tv"
                 s = input("Season number: ").strip()
                 result["season"] = int(s) if s.isdigit() else 1
@@ -592,8 +622,22 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
                 result["start_episode"] = int(ep) if ep.isdigit() else 1
         return result
 
-    if raw_label in cache:
-        cached = cache[raw_label]
+    # Build composite cache key; also scan for matching prefix to support
+    # multi-feature discs (same raw_label, different title/year entries).
+    cache_key = f"{raw_label}|{manual_title or ''}|{manual_year or ''}"
+    # Fall back: check old bare raw_label key (backward compat) and prefix matches
+    label_prefix = f"{raw_label}|"
+    prefix_hits = [k for k in cache if k == raw_label or k.startswith(label_prefix)]
+
+    cached = None
+    if cache_key in cache:
+        cached = cache[cache_key]
+    elif len(prefix_hits) == 1:
+        # Only one entry for this disc label — use it unambiguously
+        cached = cache[prefix_hits[0]]
+    # If multiple prefix hits and no exact composite key, fall through to TMDb search
+
+    if cached is not None:
         cached_type = cached.get("media_type", "movie")
 
         # For TV shows with identical disc labels across seasons,
@@ -626,7 +670,11 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
                 if meta:
                     result["metadata"] = meta
             # Auto-compute start_episode from disc map for cache-hit TV discs
-            if (result.get("disc") or 0) > 1 and result.get("start_episode") is None and result.get("title"):
+            if (
+                (result.get("disc") or 0) > 1
+                and result.get("start_episode") is None
+                and result.get("title")
+            ):
                 computed = get_disc_start_episode(
                     result["title"],
                     result.get("season") or 1,
@@ -634,7 +682,9 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
                 )
                 if computed is not None:
                     result["start_episode"] = computed
-                    state.log.info(f"  Auto-computed start_episode={computed} from disc map (disc {result['disc']})")
+                    state.log.info(
+                        f"  Auto-computed start_episode={computed} from disc map (disc {result['disc']})"
+                    )
             return result
 
     cleaned, detected_season, detected_disc = clean_disc_label(raw_label)
@@ -675,7 +725,9 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
             )
             if computed is not None:
                 result["start_episode"] = computed
-                state.log.info(f"  Auto-computed start_episode={computed} from disc map (disc {result['disc']})")
+                state.log.info(
+                    f"  Auto-computed start_episode={computed} from disc map (disc {result['disc']})"
+                )
     elif sys.stdin.isatty():
         state.log.warning(f"  No TMDb match for disc label '{raw_label}'.")
         print(f"\n  The disc label '{raw_label}' didn't match anything on TMDb.")
@@ -686,7 +738,7 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
             result["title"] = cleaned or raw_label
         else:
             mtype = input("  Is this a [m]ovie or [t]v show? [m]: ").strip().lower()
-            if mtype.startswith('t'):
+            if mtype.startswith("t"):
                 result["media_type"] = "tv"
                 s = input("  Season number [1]: ").strip()
                 result["season"] = int(s) if s.isdigit() else 1
@@ -698,7 +750,7 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
                 meta, detected_type = tmdb_dual_search(manual_title)
                 if detected_type == "tv" and result["media_type"] != "tv":
                     print("  TMDb thinks this is a TV show. Switch to TV mode? [Y/n]: ", end="")
-                    if input().strip().lower() != 'n':
+                    if input().strip().lower() != "n":
                         result["media_type"] = "tv"
                         if not result.get("season"):
                             s = input("  Season number [1]: ").strip()
@@ -723,9 +775,11 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
     if sys.stdin.isatty():
         type_str = result["media_type"].upper()
         season_str = f" S{result['season']:02d}" if result.get("season") else ""
-        print(f"\n  Detected [{type_str}]: {result['title']}"
-              + (f" ({result['year']})" if result.get('year') else "")
-              + season_str)
+        print(
+            f"\n  Detected [{type_str}]: {result['title']}"
+            + (f" ({result['year']})" if result.get("year") else "")
+            + season_str
+        )
 
         user_confirmed_type = result.get("_user_set_type", False)
         if user_confirmed_type:
@@ -733,11 +787,11 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
         else:
             confirm = input("  Accept? [Y/n/edit/tv/movie]: ").strip().lower()
 
-        if confirm == 'n':
+        if confirm == "n":
             result["title"] = input("  Enter correct title: ").strip()
             result["year"] = input("  Enter year (or Enter to skip): ").strip() or None
             mtype = input("  Type [m]ovie or [t]v? [m]: ").strip().lower()
-            if mtype.startswith('t'):
+            if mtype.startswith("t"):
                 result["media_type"] = "tv"
             else:
                 result["media_type"] = "movie"
@@ -750,7 +804,7 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
                 result["year"] = meta.get("year")
                 result["metadata"] = meta
 
-        elif confirm == 'tv' and not user_confirmed_type:
+        elif confirm == "tv" and not user_confirmed_type:
             result["media_type"] = "tv"
             meta = tmdb_search_tv(result["title"])
             if meta:
@@ -758,7 +812,7 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
                 result["year"] = meta.get("year")
                 result["metadata"] = meta
 
-        elif confirm == 'movie' and not user_confirmed_type:
+        elif confirm == "movie" and not user_confirmed_type:
             result["media_type"] = "movie"
             meta = tmdb_search(result["title"])
             if meta:
@@ -766,9 +820,11 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
                 result["year"] = meta.get("year")
                 result["metadata"] = meta
 
-        elif confirm == 'edit':
+        elif confirm == "edit":
             result["title"] = input(f"  Title [{result['title']}]: ").strip() or result["title"]
-            result["year"] = input(f"  Year [{result.get('year', '')}]: ").strip() or result.get("year")
+            result["year"] = input(f"  Year [{result.get('year', '')}]: ").strip() or result.get(
+                "year"
+            )
 
         if result["media_type"] == "tv":
             if not result.get("season"):
@@ -778,20 +834,27 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
                 disc_num = result.get("disc")
                 if disc_num and disc_num > 1:
                     # Try disc map now that we have the title
-                    computed = get_disc_start_episode(result.get("title", ""), result.get("season") or 1, disc_num)
+                    computed = get_disc_start_episode(
+                        result.get("title", ""), result.get("season") or 1, disc_num
+                    )
                     if computed is not None:
                         result["start_episode"] = computed
-                        state.log.info(f"  Auto-computed start_episode={computed} from disc map (disc {disc_num})")
+                        state.log.info(
+                            f"  Auto-computed start_episode={computed} from disc map (disc {disc_num})"
+                        )
                     else:
-                        ep = input(f"  Disc {disc_num} detected, but no disc {disc_num - 1} record found.\n"
-                                   f"  Starting episode number: ").strip()
+                        ep = input(
+                            f"  Disc {disc_num} detected, but no disc {disc_num - 1} record found.\n"
+                            f"  Starting episode number: "
+                        ).strip()
                         result["start_episode"] = int(ep) if ep.isdigit() else 1
                 else:
                     ep = input("  Starting episode number [1]: ").strip()
                     result["start_episode"] = int(ep) if ep.isdigit() else 1
 
     if result.get("metadata") and result.get("title"):
-        cache[raw_label] = {
+        write_key = f"{raw_label}|{result['title']}|{result.get('year') or ''}"
+        cache[write_key] = {
             "title": result["title"],
             "year": result.get("year"),
             "media_type": result["media_type"],
@@ -801,7 +864,11 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
         save_metadata_cache(cache)
 
     # Warn if disc > 1 but start_episode is still unknown (headless/non-TTY mode)
-    if (result.get("disc") or 0) > 1 and result.get("start_episode") is None and not sys.stdin.isatty():
+    if (
+        (result.get("disc") or 0) > 1
+        and result.get("start_episode") is None
+        and not sys.stdin.isatty()
+    ):
         state.log.warning(
             f"  Disc {result['disc']} detected but no disc {result['disc'] - 1} record found in cache. "
             f"Defaulting start_episode to 1. Pass --episode to override."
@@ -814,6 +881,7 @@ def get_disc_metadata(manual_title=None, manual_year=None, media_type=None,
 # ARTWORK & NFO
 # ============================================================================
 
+
 def download_artwork(metadata, dest_dir):
     """Download poster and fanart from TMDb."""
     if not metadata:
@@ -821,7 +889,7 @@ def download_artwork(metadata, dest_dir):
 
     poster_path = metadata.get("poster_path")
     if poster_path:
-        url = f"https://image.tmdb.org/t/p/original{poster_path}"
+        url = f"https://image.tmdb.org/t/p/w500{poster_path}"
         dest = Path(dest_dir) / "poster.jpg"
         try:
             urllib.request.urlretrieve(url, str(dest))
@@ -831,7 +899,7 @@ def download_artwork(metadata, dest_dir):
 
     backdrop = metadata.get("backdrop_path")
     if backdrop:
-        url = f"https://image.tmdb.org/t/p/original{backdrop}"
+        url = f"https://image.tmdb.org/t/p/w780{backdrop}"
         dest = Path(dest_dir) / "fanart.jpg"
         try:
             urllib.request.urlretrieve(url, str(dest))
@@ -852,46 +920,48 @@ def write_nfo(metadata, dest_dir, filename):
     def esc(text):
         if not text:
             return ""
-        return (str(text)
-                .replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-                .replace('"', "&quot;"))
+        return (
+            str(text)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
 
     lines = [
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-        '<movie>',
-        f'  <title>{esc(title)}</title>',
-        f'  <originaltitle>{esc(metadata.get("original_title", title))}</originaltitle>',
-        f'  <year>{esc(year)}</year>',
-        f'  <plot>{esc(metadata.get("overview", ""))}</plot>',
-        f'  <tagline>{esc(metadata.get("tagline", ""))}</tagline>',
-        f'  <runtime>{metadata.get("runtime", "")}</runtime>',
-        f'  <mpaa>{esc(metadata.get("certification", ""))}</mpaa>',
-        f'  <rating>{metadata.get("vote_average", "")}</rating>',
-        f'  <studio>{esc(metadata.get("studio", ""))}</studio>',
+        "<movie>",
+        f"  <title>{esc(title)}</title>",
+        f"  <originaltitle>{esc(metadata.get('original_title', title))}</originaltitle>",
+        f"  <year>{esc(year)}</year>",
+        f"  <plot>{esc(metadata.get('overview', ''))}</plot>",
+        f"  <tagline>{esc(metadata.get('tagline', ''))}</tagline>",
+        f"  <runtime>{metadata.get('runtime', '')}</runtime>",
+        f"  <mpaa>{esc(metadata.get('certification', ''))}</mpaa>",
+        f"  <rating>{metadata.get('vote_average', '')}</rating>",
+        f"  <studio>{esc(metadata.get('studio', ''))}</studio>",
         f'  <uniqueid type="tmdb">{metadata.get("tmdb_id", "")}</uniqueid>',
     ]
 
     for genre in metadata.get("genres", []):
-        lines.append(f'  <genre>{esc(genre)}</genre>')
+        lines.append(f"  <genre>{esc(genre)}</genre>")
     for director in metadata.get("directors", []):
-        lines.append(f'  <director>{esc(director)}</director>')
+        lines.append(f"  <director>{esc(director)}</director>")
     for actor in metadata.get("cast", []):
-        lines.append('  <actor>')
-        lines.append(f'    <name>{esc(actor["name"])}</name>')
-        lines.append(f'    <role>{esc(actor.get("role", ""))}</role>')
-        lines.append('  </actor>')
+        lines.append("  <actor>")
+        lines.append(f"    <name>{esc(actor['name'])}</name>")
+        lines.append(f"    <role>{esc(actor.get('role', ''))}</role>")
+        lines.append("  </actor>")
 
     if metadata.get("poster_path"):
         lines.append('  <thumb aspect="poster">poster.jpg</thumb>')
-    lines.append('  <fanart>')
-    lines.append('    <thumb>fanart.jpg</thumb>')
-    lines.append('  </fanart>')
+    lines.append("  <fanart>")
+    lines.append("    <thumb>fanart.jpg</thumb>")
+    lines.append("  </fanart>")
 
-    lines.append('</movie>')
+    lines.append("</movie>")
 
-    nfo_path.write_text('\n'.join(lines), encoding='utf-8')
+    nfo_path.write_text("\n".join(lines), encoding="utf-8")
     state.log.info(f"  NFO written: {nfo_path}")
 
 
@@ -907,64 +977,72 @@ def write_tv_nfo(metadata, dest_dir, show_title, season_num):
     def esc(text):
         if not text:
             return ""
-        return (str(text)
-                .replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-                .replace('"', "&quot;"))
+        return (
+            str(text)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
 
     lines = [
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-        '<tvshow>',
-        f'  <title>{esc(show_title)}</title>',
-        f'  <originaltitle>{esc(metadata.get("original_title", show_title))}</originaltitle>',
-        f'  <year>{esc(metadata.get("year", ""))}</year>',
-        f'  <plot>{esc(metadata.get("overview", ""))}</plot>',
-        f'  <mpaa>{esc(metadata.get("certification", ""))}</mpaa>',
-        f'  <rating>{metadata.get("vote_average", "")}</rating>',
-        f'  <studio>{esc(metadata.get("studio", ""))}</studio>',
+        "<tvshow>",
+        f"  <title>{esc(show_title)}</title>",
+        f"  <originaltitle>{esc(metadata.get('original_title', show_title))}</originaltitle>",
+        f"  <year>{esc(metadata.get('year', ''))}</year>",
+        f"  <plot>{esc(metadata.get('overview', ''))}</plot>",
+        f"  <mpaa>{esc(metadata.get('certification', ''))}</mpaa>",
+        f"  <rating>{metadata.get('vote_average', '')}</rating>",
+        f"  <studio>{esc(metadata.get('studio', ''))}</studio>",
         f'  <uniqueid type="tmdb">{metadata.get("tmdb_id", "")}</uniqueid>',
     ]
 
     for genre in metadata.get("genres", []):
-        lines.append(f'  <genre>{esc(genre)}</genre>')
+        lines.append(f"  <genre>{esc(genre)}</genre>")
     for actor in metadata.get("cast", []):
-        lines.append('  <actor>')
-        lines.append(f'    <name>{esc(actor["name"])}</name>')
-        lines.append(f'    <role>{esc(actor.get("role", ""))}</role>')
-        lines.append('  </actor>')
+        lines.append("  <actor>")
+        lines.append(f"    <name>{esc(actor['name'])}</name>")
+        lines.append(f"    <role>{esc(actor.get('role', ''))}</role>")
+        lines.append("  </actor>")
 
-    lines.append('</tvshow>')
-    nfo_path.write_text('\n'.join(lines), encoding='utf-8')
+    lines.append("</tvshow>")
+    nfo_path.write_text("\n".join(lines), encoding="utf-8")
     state.log.info(f"  Show NFO written: {nfo_path}")
 
 
 def write_episode_nfo(episode_info, dest_path, show_title, season_num, episode_num):
     """Write a per-episode .nfo file."""
-    nfo_path = dest_path.with_suffix('.nfo')
+    nfo_path = dest_path.with_suffix(".nfo")
 
     def esc(text):
         if not text:
             return ""
-        return (str(text)
-                .replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-                .replace('"', "&quot;"))
+        return (
+            str(text)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+        )
 
-    ep_name = episode_info.get("name", f"Episode {episode_num}") if episode_info else f"Episode {episode_num}"
+    ep_name = (
+        episode_info.get("name", f"Episode {episode_num}")
+        if episode_info
+        else f"Episode {episode_num}"
+    )
     ep_plot = episode_info.get("overview", "") if episode_info else ""
     ep_aired = episode_info.get("air_date", "") if episode_info else ""
 
     lines = [
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-        '<episodedetails>',
-        f'  <title>{esc(ep_name)}</title>',
-        f'  <showtitle>{esc(show_title)}</showtitle>',
-        f'  <season>{season_num}</season>',
-        f'  <episode>{episode_num}</episode>',
-        f'  <plot>{esc(ep_plot)}</plot>',
-        f'  <aired>{esc(ep_aired)}</aired>',
-        '</episodedetails>',
+        "<episodedetails>",
+        f"  <title>{esc(ep_name)}</title>",
+        f"  <showtitle>{esc(show_title)}</showtitle>",
+        f"  <season>{season_num}</season>",
+        f"  <episode>{episode_num}</episode>",
+        f"  <plot>{esc(ep_plot)}</plot>",
+        f"  <aired>{esc(ep_aired)}</aired>",
+        "</episodedetails>",
     ]
-    nfo_path.write_text('\n'.join(lines), encoding='utf-8')
+    nfo_path.write_text("\n".join(lines), encoding="utf-8")

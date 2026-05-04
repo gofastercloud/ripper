@@ -45,16 +45,24 @@ CONFIG = state.CONFIG
 
 # Keys set by auto_tune_for_source() and read by compress_mkv()
 _ENCODER_CONFIG_KEYS = [
-    "encoder", "quality_rf", "encoder_preset", "encoder_profile",
-    "encoder_level", "hq_mode", "deinterlace", "encoder_tune",
-    "audio_mode", "audio_lang",
+    "encoder",
+    "quality_rf",
+    "encoder_preset",
+    "encoder_profile",
+    "encoder_level",
+    "hq_mode",
+    "deinterlace",
+    "encoder_tune",
+    "audio_mode",
+    "audio_lang",
 ]
 
 
 @dataclass
 class EncodeJob:
     """A single encode job for the watch-mode encoder worker."""
-    job_type: str           # "movie" or "tv_episode"
+
+    job_type: str  # "movie" or "tv_episode"
     title_name: str
     year: str | None
     rip_mkv: Path
@@ -84,6 +92,7 @@ def restore_encoder_config(snap):
 # STEP 1: RIP WITH MAKEMKV
 # ============================================================================
 
+
 def rip_disc(title_name=None):
     """Rip the main feature from the inserted disc. Returns (mkv_path, source_info) or (None, None)."""
     makemkv = CONFIG["makemkv_bin"]
@@ -108,10 +117,14 @@ def rip_disc(title_name=None):
     state.log.info("=" * 60)
 
     state.log.info("Scanning disc for titles...")
-    scan = run_cmd([makemkv, "-r", "--minlength=0", "info", "disc:0"], timeout=300)
+    scan = run_cmd([makemkv, "-r", "--minlength=0", "info", "disc:0"], timeout=600)
     if scan is None or scan.returncode != 0:
-        state.log.error("Failed to scan disc. Is a disc inserted?")
-        return None, None
+        state.log.warning("Scan failed — retrying in 10 seconds...")
+        time.sleep(10)
+        scan = run_cmd([makemkv, "-r", "--minlength=0", "info", "disc:0"], timeout=600)
+        if scan is None or scan.returncode != 0:
+            state.log.error("Failed to scan disc. Is a disc inserted?")
+            return None, None
 
     source_info = detect_source_format(scan.stdout)
     auto_tune_for_source(source_info)
@@ -132,8 +145,7 @@ def rip_disc(title_name=None):
         state.log.error("No titles found on disc.")
         return None, None
 
-    best_title = None
-    best_duration = 0
+    candidates = []
 
     for tid, attrs in titles.items():
         duration_str = attrs.get(9, "0:00:00")
@@ -143,18 +155,30 @@ def rip_disc(title_name=None):
         except (ValueError, IndexError):
             seconds = 0
 
-        if seconds > best_duration:
-            best_duration = seconds
-            best_title = tid
-
         name = attrs.get(2, f"Title {tid}")
         size_bytes = int(attrs.get(11, 0))
-        size_gb = size_bytes / (1024 ** 3) if size_bytes else 0
+        size_gb = size_bytes / (1024**3) if size_bytes else 0
         state.log.info(f"  Title {tid}: {name} — {duration_str} ({size_gb:.1f} GB)")
 
-    if best_title is None or best_duration < min_length:
+        if seconds >= min_length:
+            candidates.append((tid, seconds))
+
+    if not candidates:
         state.log.error(f"No title found longer than {min_length // 60} minutes.")
         return None, None
+
+    sorted_durations = sorted(c[1] for c in candidates)
+    mid = len(sorted_durations) // 2
+    median_duration = (
+        sorted_durations[mid]
+        if len(sorted_durations) % 2 == 1
+        else (sorted_durations[mid - 1] + sorted_durations[mid]) / 2
+    )
+    filtered = [c for c in candidates if c[1] <= median_duration * 2.5]
+    if not filtered:
+        filtered = candidates
+
+    best_title, best_duration = max(filtered, key=lambda c: c[1])
 
     state.log.info(f"Selected title {best_title} ({best_duration // 60} min)")
 
@@ -162,9 +186,14 @@ def rip_disc(title_name=None):
     start_time = time.time()
     returncode, stderr = run_cmd_progress(
         [
-            makemkv, "-r", "mkv", "disc:0",
-            str(best_title), str(rip_out),
-            "--minlength=0", "--progress=-stdout",
+            makemkv,
+            "-r",
+            "mkv",
+            "disc:0",
+            str(best_title),
+            str(rip_out),
+            "--minlength=0",
+            "--progress=-stdout",
         ],
         timeout=7200,
         progress_handler=makemkv_progress,
@@ -189,15 +218,23 @@ def rip_disc(title_name=None):
 
     mkv_file = max(mkv_files, key=lambda f: f.stat().st_size)
     size_bytes = mkv_file.stat().st_size
-    size_gb = size_bytes / (1024 ** 3)
+    size_gb = size_bytes / (1024**3)
     state.log.info(f"Rip complete: {mkv_file.name} ({size_gb:.1f} GB)")
 
     if size_bytes < 100_000_000:  # < 100 MB is effectively a failed rip
-        state.log.error(f"Ripped file is too small ({size_bytes / 1e6:.1f} MB) — MakeMKV likely failed.")
+        state.log.error(
+            f"Ripped file is too small ({size_bytes / 1e6:.1f} MB) — MakeMKV likely failed."
+        )
         state.log.error("Try ejecting and re-inserting the disc, or check MakeMKV logs.")
         if stderr:
             state.log.error(f"MakeMKV stderr: {stderr[-1000:]}")
         return None, None
+
+    if CONFIG.get("ffprobe_bin"):
+        rip_probe = probe_media_file(mkv_file)
+        if rip_probe is None or not rip_probe.get("video_codec"):
+            state.log.error("Rip appears corrupt (no video track detected)")
+            return None, None
 
     return mkv_file, source_info
 
@@ -205,6 +242,7 @@ def rip_disc(title_name=None):
 # ============================================================================
 # STEP 2: COMPRESS WITH HANDBRAKE
 # ============================================================================
+
 
 def compress_mkv(input_mkv, title_name=None, output_dir=None):
     """Compress with HandBrake, preserving HDR10 and Dolby Vision metadata."""
@@ -246,37 +284,56 @@ def compress_mkv(input_mkv, title_name=None, output_dir=None):
 
     cmd = [
         hb,
-        "--input", str(input_mkv),
-        "--output", str(output_file),
-        "--format", "av_mkv",
-        "--encoder", CONFIG["encoder"],
-        "--quality", str(CONFIG["quality_rf"]),
-        "--encoder-preset", CONFIG["encoder_preset"],
-        "--encoder-profile", CONFIG["encoder_profile"],
-        "--encoder-level", CONFIG["encoder_level"],
-        "--pfr",
+        "--input",
+        str(input_mkv),
+        "--output",
+        str(output_file),
+        "--format",
+        "av_mkv",
+        "--encoder",
+        CONFIG["encoder"],
+        "--quality",
+        str(CONFIG["quality_rf"]),
+        "--encoder-preset",
+        CONFIG["encoder_preset"],
+        "--encoder-profile",
+        CONFIG["encoder_profile"],
+        "--encoder-level",
+        CONFIG["encoder_level"],
     ]
 
     if is_hq:
-        cmd.extend([
-            "--encopts",
-            "aq-mode=3:rd=4:psy-rd=2.0:psy-rdoq=1.0:rc-lookahead=60:bframes=8:ref=5",
-        ])
+        cmd.extend(
+            [
+                "--encopts",
+                "aq-mode=3:rd=4:psy-rd=2.0:psy-rdoq=1.0:rc-lookahead=60:bframes=8:ref=5",
+            ]
+        )
 
-    cmd.extend([
-        "--non-anamorphic",
-        "--crop", "0:0:0:0",
-        "--audio-lang-list", CONFIG.get("audio_lang", "eng,und"),
-        "--all-audio",
-        "--audio-fallback", "aac",
-        "--all-subtitles",
-    ])
+    cmd.extend(
+        [
+            "--non-anamorphic",
+            "--crop",
+            "0:0:0:0",
+            "--audio-lang-list",
+            CONFIG.get("audio_lang", "eng,und"),
+            "--all-audio",
+            "--audio-fallback",
+            "aac",
+            "--subtitle-lang-list",
+            CONFIG.get("audio_lang", "eng,und"),
+            "--subtitle",
+            "scan",
+        ]
+    )
 
     audio_mode = CONFIG.get("audio_mode", "copy,aac")
     if audio_mode == "aac":
         cmd.extend(["--aencoder", "aac", "--mixdown", "stereo"])
-    else:
+    elif is_hq:
         cmd.extend(["--aencoder", "copy,aac", "--mixdown", "none,stereo"])
+    else:
+        cmd.extend(["--aencoder", "copy,aac", "--mixdown", "none,stereo", "--ab", "0,160"])
 
     if CONFIG.get("deinterlace"):
         cmd.extend(["--comb-detect", "--decomb"])
@@ -286,9 +343,7 @@ def compress_mkv(input_mkv, title_name=None, output_dir=None):
         cmd.extend(["--encoder-tune", CONFIG["encoder_tune"]])
 
     start_time = time.time()
-    returncode, stderr = run_cmd_progress(
-        cmd, timeout=86400, progress_handler=handbrake_progress
-    )
+    returncode, stderr = run_cmd_progress(cmd, timeout=86400, progress_handler=handbrake_progress)
     if not (state.tui and state.tui.enabled):
         print()
 
@@ -308,8 +363,8 @@ def compress_mkv(input_mkv, title_name=None, output_dir=None):
     hours, remainder = divmod(int(elapsed), 3600)
     minutes, seconds = divmod(remainder, 60)
 
-    in_size = input_mkv.stat().st_size / (1024 ** 3)
-    out_size = output_file.stat().st_size / (1024 ** 3)
+    in_size = input_mkv.stat().st_size / (1024**3)
+    out_size = output_file.stat().st_size / (1024**3)
     ratio = (1 - out_size / in_size) * 100
 
     state.log.info(f"Encode complete in {hours}h {minutes}m {seconds}s")
@@ -328,6 +383,7 @@ def compress_mkv(input_mkv, title_name=None, output_dir=None):
 # ============================================================================
 # STEP 3: ORGANIZE
 # ============================================================================
+
 
 def organize_file(encoded_file, title_name, year=None):
     """Move encoded file to Plex/Jellyfin naming: Movies/Title (Year)/Title (Year).mkv"""
@@ -383,6 +439,7 @@ def organize_tv_episode(encoded_file, show_title, year, season_num, episode_num,
 # TV SHOW: MULTI-EPISODE RIP
 # ============================================================================
 
+
 def rip_tv_disc(title_name, season_num, start_episode=1, episodes_info=None):
     """Rip all episode-length titles from a TV disc."""
     makemkv = CONFIG["makemkv_bin"]
@@ -397,7 +454,7 @@ def rip_tv_disc(title_name, season_num, start_episode=1, episodes_info=None):
     state.log.info("=" * 60)
 
     state.log.info("Scanning disc for titles...")
-    scan = run_cmd([makemkv, "-r", "--minlength=0", "info", "disc:0"], timeout=300)
+    scan = run_cmd([makemkv, "-r", "--minlength=0", "info", "disc:0"], timeout=600)
     if scan is None or scan.returncode != 0:
         state.log.error("Failed to scan disc.")
         return []
@@ -432,7 +489,7 @@ def rip_tv_disc(title_name, season_num, start_episode=1, episodes_info=None):
 
         name = attrs.get(2, f"Title {tid}")
         size_bytes = int(attrs.get(11, 0))
-        size_gb = size_bytes / (1024 ** 3) if size_bytes else 0
+        size_gb = size_bytes / (1024**3) if size_bytes else 0
 
         state.log.info(f"  Title {tid}: {name} — {duration_str} ({size_gb:.1f} GB)")
 
@@ -446,9 +503,14 @@ def rip_tv_disc(title_name, season_num, start_episode=1, episodes_info=None):
     episode_candidates.sort(key=lambda x: x[0])
 
     if len(episode_candidates) > 2:
-        durations = [c[1] for c in episode_candidates]
-        avg_duration = sum(durations) / len(durations)
-        filtered = [c for c in episode_candidates if c[1] < avg_duration * 1.8]
+        sorted_durs = sorted(c[1] for c in episode_candidates)
+        mid = len(sorted_durs) // 2
+        median_dur = (
+            sorted_durs[mid]
+            if len(sorted_durs) % 2 == 1
+            else (sorted_durs[mid - 1] + sorted_durs[mid]) / 2
+        )
+        filtered = [c for c in episode_candidates if c[1] <= median_dur * 2.0]
         if len(filtered) >= 2:
             removed = len(episode_candidates) - len(filtered)
             if removed > 0:
@@ -481,9 +543,14 @@ def rip_tv_disc(title_name, season_num, start_episode=1, episodes_info=None):
 
         returncode, _stderr = run_cmd_progress(
             [
-                makemkv, "-r", "mkv", "disc:0",
-                str(tid), str(rip_out),
-                "--minlength=0", "--progress=-stdout",
+                makemkv,
+                "-r",
+                "mkv",
+                "disc:0",
+                str(tid),
+                str(rip_out),
+                "--minlength=0",
+                "--progress=-stdout",
             ],
             timeout=3600,
             progress_handler=makemkv_progress,
@@ -498,7 +565,7 @@ def rip_tv_disc(title_name, season_num, start_episode=1, episodes_info=None):
         mkv_files = sorted(rip_out.glob("*.mkv"), key=lambda f: f.stat().st_mtime)
         if mkv_files:
             latest = mkv_files[-1]
-            size_gb = latest.stat().st_size / (1024 ** 3)
+            size_gb = latest.stat().st_size / (1024**3)
             state.log.info(f"  Ripped: {latest.name} ({size_gb:.1f} GB)")
             ripped.append((latest, ep_num))
 
@@ -506,8 +573,9 @@ def rip_tv_disc(title_name, season_num, start_episode=1, episodes_info=None):
     return ripped
 
 
-def _rip_tv_disc_parallel(title_name, season_num, start_episode, episodes_info,
-                           encode_queue, rip_dirs_to_clean):
+def _rip_tv_disc_parallel(
+    title_name, season_num, start_episode, episodes_info, encode_queue, rip_dirs_to_clean
+):
     """Rip TV episodes and push each to encode_queue immediately after ripping."""
     makemkv = CONFIG["makemkv_bin"]
     min_length = CONFIG["min_episode_length"]
@@ -522,7 +590,7 @@ def _rip_tv_disc_parallel(title_name, season_num, start_episode, episodes_info,
     state.log.info("=" * 60)
 
     state.log.info("Scanning disc for titles...")
-    scan = run_cmd([makemkv, "-r", "--minlength=0", "info", "disc:0"], timeout=300)
+    scan = run_cmd([makemkv, "-r", "--minlength=0", "info", "disc:0"], timeout=600)
     if scan is None or scan.returncode != 0:
         state.log.error("Failed to scan disc.")
         return []
@@ -557,7 +625,7 @@ def _rip_tv_disc_parallel(title_name, season_num, start_episode, episodes_info,
 
         name = attrs.get(2, f"Title {tid}")
         size_bytes = int(attrs.get(11, 0))
-        size_gb = size_bytes / (1024 ** 3) if size_bytes else 0
+        size_gb = size_bytes / (1024**3) if size_bytes else 0
 
         state.log.info(f"  Title {tid}: {name} — {duration_str} ({size_gb:.1f} GB)")
 
@@ -571,9 +639,14 @@ def _rip_tv_disc_parallel(title_name, season_num, start_episode, episodes_info,
     episode_candidates.sort(key=lambda x: x[0])
 
     if len(episode_candidates) > 2:
-        durations = [c[1] for c in episode_candidates]
-        avg_duration = sum(durations) / len(durations)
-        filtered = [c for c in episode_candidates if c[1] < avg_duration * 1.8]
+        sorted_durs = sorted(c[1] for c in episode_candidates)
+        mid = len(sorted_durs) // 2
+        median_dur = (
+            sorted_durs[mid]
+            if len(sorted_durs) % 2 == 1
+            else (sorted_durs[mid - 1] + sorted_durs[mid]) / 2
+        )
+        filtered = [c for c in episode_candidates if c[1] <= median_dur * 2.0]
         if len(filtered) >= 2:
             removed = len(episode_candidates) - len(filtered)
             if removed > 0:
@@ -621,9 +694,14 @@ def _rip_tv_disc_parallel(title_name, season_num, start_episode, episodes_info,
 
         returncode, _stderr = run_cmd_progress(
             [
-                makemkv, "-r", "mkv", "disc:0",
-                str(tid), str(rip_out),
-                "--minlength=0", "--progress=-stdout",
+                makemkv,
+                "-r",
+                "mkv",
+                "disc:0",
+                str(tid),
+                str(rip_out),
+                "--minlength=0",
+                "--progress=-stdout",
             ],
             timeout=3600,
             progress_handler=makemkv_progress,
@@ -644,7 +722,7 @@ def _rip_tv_disc_parallel(title_name, season_num, start_episode, episodes_info,
         mkv_files = sorted(rip_out.glob("*.mkv"), key=lambda f: f.stat().st_mtime)
         if mkv_files:
             latest = mkv_files[-1]
-            size_gb = latest.stat().st_size / (1024 ** 3)
+            size_gb = latest.stat().st_size / (1024**3)
             state.log.info(f"  [RIP] Done: {latest.name} ({size_gb:.1f} GB) → queued for encode")
             ripped.append((latest, ep_num))
             encode_queue.put((latest, ep_num))
@@ -659,8 +737,10 @@ def _rip_tv_disc_parallel(title_name, season_num, start_episode, episodes_info,
 # FULL PIPELINE
 # ============================================================================
 
-def run_pipeline(title_name=None, year=None, media_type=None,
-                 season=None, start_episode=None, disc=None):
+
+def run_pipeline(
+    title_name=None, year=None, media_type=None, season=None, start_episode=None, disc=None
+):
     """Run the complete rip → compress → organize pipeline."""
     ensure_dirs()
 
@@ -668,6 +748,7 @@ def run_pipeline(title_name=None, year=None, media_type=None,
         return False
 
     from ripper.cli import check_drive
+
     drive = check_drive()
     if drive and not drive["found"]:
         return False
@@ -694,8 +775,10 @@ def run_pipeline(title_name=None, year=None, media_type=None,
         state.log.error("No title could be determined. Use --title to specify manually.")
         return False
 
-    state.log.info(f"\nStarting pipeline for [{media_type.upper()}]: {title_name}"
-                   + (f" ({year})" if year else ""))
+    state.log.info(
+        f"\nStarting pipeline for [{media_type.upper()}]: {title_name}"
+        + (f" ({year})" if year else "")
+    )
     state.log.info(f"Start time: {datetime.now():%Y-%m-%d %H:%M:%S}\n")
 
     if sys.stdout.isatty():
@@ -704,16 +787,25 @@ def run_pipeline(title_name=None, year=None, media_type=None,
 
         poster_path = meta.get("poster_path") if meta else None
         if poster_path:
-            art = poster_to_ascii(poster_path)
-            if art:
-                state.tui.set_poster(art)
+            poster_art = [None]
+
+            def _load_poster():
+                poster_art[0] = poster_to_ascii(poster_path)
+                if state.tui and state.tui.enabled and poster_art[0]:
+                    state.tui.set_poster(poster_art[0])
+
+            threading.Thread(target=_load_poster, daemon=True).start()
 
         state.tui.start()
         state.tui.start_disc_timer()
 
     try:
         result = _run_pipeline_inner(
-            title_name, year, media_type, meta, disc_info,
+            title_name,
+            year,
+            media_type,
+            meta,
+            disc_info,
         )
     finally:
         if state.tui:
@@ -775,19 +867,17 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
 
         final_dir = final.parent
         if meta:
-            folder_name = sanitize_filename(
-                f"{title_name} ({year})" if year else title_name
-            )
+            folder_name = sanitize_filename(f"{title_name} ({year})" if year else title_name)
             write_nfo(meta, final_dir, folder_name)
             download_artwork(meta, final_dir)
 
-        rip_size = rip_mkv.stat().st_size / (1024 ** 3) if rip_mkv.exists() else 0
+        rip_size = rip_mkv.stat().st_size / (1024**3) if rip_mkv.exists() else 0
         state.log.info(f"Raw rip preserved in _rips/ ({rip_size:.1f} GB). Use --cleanup to remove.")
 
         # Write history record
         encode_elapsed = time.time() - encode_start
-        raw_gb = rip_mkv.stat().st_size / (1024 ** 3) if rip_mkv.exists() else None
-        enc_gb = final.stat().st_size / (1024 ** 3) if final.exists() else None
+        raw_gb = rip_mkv.stat().st_size / (1024**3) if rip_mkv.exists() else None
+        enc_gb = final.stat().st_size / (1024**3) if final.exists() else None
         probe = probe_media_file(final)
         _source = _source_info or {}
         history_rec = {
@@ -795,19 +885,28 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
             "year": year,
             "media_type": "movie",
             "disc_type": _source.get("disc_type"),
-            "resolution": f"{_source.get('width', '')}x{_source.get('height', '')}" if _source.get("width") else None,
+            "resolution": f"{_source.get('width', '')}x{_source.get('height', '')}"
+            if _source.get("width")
+            else None,
             "date": datetime.now().isoformat(timespec="seconds"),
             "rip_time_min": int(rip_elapsed // 60),
             "encode_time_min": int(encode_elapsed // 60),
             "raw_size_gb": round(raw_gb, 1) if raw_gb else None,
             "encoded_size_gb": round(enc_gb, 1) if enc_gb else None,
-            "compression_pct": round((1 - enc_gb / raw_gb) * 100) if raw_gb and enc_gb and raw_gb > 0 else None,
-            "video_codec": probe.get("video_codec", "").upper() + (" " + probe.get("video_profile", "")).rstrip() if probe else None,
+            "compression_pct": round((1 - enc_gb / raw_gb) * 100)
+            if raw_gb and enc_gb and raw_gb > 0
+            else None,
+            "video_codec": probe.get("video_codec", "").upper()
+            + (" " + probe.get("video_profile", "")).rstrip()
+            if probe
+            else None,
             "hdr": probe.get("hdr") if probe else None,
             "audio": " + ".join(
                 t["codec"].upper() + (" " + t["layout"] if t["layout"] else f" {t['channels']}ch")
                 for t in probe.get("audio_tracks", [])
-            ) if probe else None,
+            )
+            if probe
+            else None,
             "encoder": CONFIG.get("encoder"),
             "quality_rf": CONFIG.get("quality_rf"),
             "episodes": None,
@@ -820,8 +919,13 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
     # ---- TV SHOW PIPELINE (parallel rip + encode) ----
     else:
         season_num = disc_info.get("season") or 1
-        ep_start = disc_info.get("start_episode") or 1
         disc_num = disc_info.get("disc")
+        if disc_info.get("start_episode") is None and disc_num and disc_num > 1:
+            state.log.warning(
+                f"Warning: disc episode count for disc {disc_num - 1} not found in cache"
+                f" — defaulting to episode 1. Re-rip prior discs to fix episode numbering."
+            )
+        ep_start = disc_info.get("start_episode") or 1
 
         episodes_info = []
         if meta and meta.get("tmdb_id"):
@@ -856,12 +960,13 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
 
                 if state.tui and state.tui.enabled:
                     state.tui.update_queue_item(ep_tag, "encoding")
-                    state.tui.update_encode(0.0, task=f"{ep_tag} — {ep_name}" if ep_name else ep_tag)
+                    state.tui.update_encode(
+                        0.0, task=f"{ep_tag} — {ep_name}" if ep_name else ep_tag
+                    )
 
                 ep_raw_size = rip_mkv.stat().st_size if rip_mkv.exists() else 0
                 ep_encode_start = time.time()
-                encoded = compress_mkv(rip_mkv, encode_name,
-                                       output_dir=CONFIG["rip_dir"])
+                encoded = compress_mkv(rip_mkv, encode_name, output_dir=CONFIG["rip_dir"])
                 if not encoded:
                     state.log.error(f"  [ENCODE] Failed {ep_tag}")
                     if state.tui and state.tui.enabled:
@@ -870,9 +975,7 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
                     continue
                 ep_encode_elapsed = time.time() - ep_encode_start
 
-                final = organize_tv_episode(
-                    encoded, title_name, year, season_num, ep_num, ep_name
-                )
+                final = organize_tv_episode(encoded, title_name, year, season_num, ep_num, ep_name)
                 write_episode_nfo(ep_info, final, title_name, season_num, ep_num)
                 encode_results.append((ep_num, final))
 
@@ -882,8 +985,8 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
                     state.tui.log(f"{ep_tag} complete: {final.name}")
 
                 # Write per-episode history record
-                ep_enc_gb = final.stat().st_size / (1024 ** 3) if final.exists() else None
-                ep_raw_gb = ep_raw_size / (1024 ** 3) if ep_raw_size else None
+                ep_enc_gb = final.stat().st_size / (1024**3) if final.exists() else None
+                ep_raw_gb = ep_raw_size / (1024**3) if ep_raw_size else None
                 ep_probe = probe_media_file(final)
                 ep_history = {
                     "title": f"{title_name} {ep_tag}",
@@ -896,13 +999,21 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
                     "encode_time_min": int(ep_encode_elapsed // 60),
                     "raw_size_gb": round(ep_raw_gb, 1) if ep_raw_gb else None,
                     "encoded_size_gb": round(ep_enc_gb, 1) if ep_enc_gb else None,
-                    "compression_pct": round((1 - ep_enc_gb / ep_raw_gb) * 100) if ep_raw_gb and ep_enc_gb and ep_raw_gb > 0 else None,
-                    "video_codec": ep_probe.get("video_codec", "").upper() + (" " + ep_probe.get("video_profile", "")).rstrip() if ep_probe else None,
+                    "compression_pct": round((1 - ep_enc_gb / ep_raw_gb) * 100)
+                    if ep_raw_gb and ep_enc_gb and ep_raw_gb > 0
+                    else None,
+                    "video_codec": ep_probe.get("video_codec", "").upper()
+                    + (" " + ep_probe.get("video_profile", "")).rstrip()
+                    if ep_probe
+                    else None,
                     "hdr": ep_probe.get("hdr") if ep_probe else None,
                     "audio": " + ".join(
-                        t["codec"].upper() + (" " + t["layout"] if t["layout"] else f" {t['channels']}ch")
+                        t["codec"].upper()
+                        + (" " + t["layout"] if t["layout"] else f" {t['channels']}ch")
                         for t in ep_probe.get("audio_tracks", [])
-                    ) if ep_probe else None,
+                    )
+                    if ep_probe
+                    else None,
                     "encoder": CONFIG.get("encoder"),
                     "quality_rf": CONFIG.get("quality_rf"),
                     "episodes": 1,
@@ -919,8 +1030,12 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
         encoder_thread.start()
 
         ripped_episodes = _rip_tv_disc_parallel(
-            title_name, season_num, ep_start, episodes_info,
-            encode_q, rip_dirs_to_clean,
+            title_name,
+            season_num,
+            ep_start,
+            episodes_info,
+            encode_q,
+            rip_dirs_to_clean,
         )
 
         if disc_num is not None and ripped_episodes:
@@ -956,11 +1071,18 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
                         ep = ep_map.get(str(f.resolve()))
                         manifest_files.append((f, ep))
                     write_rip_manifest(rip_dir, manifest_files)
-                rip_size = sum(f.stat().st_size for f in rip_dir.rglob("*") if f.is_file()) / (1024 ** 3)
-                state.log.info(f"Raw rips preserved in _rips/ ({rip_size:.1f} GB). Use --cleanup to remove.")
+                rip_size = sum(f.stat().st_size for f in rip_dir.rglob("*") if f.is_file()) / (
+                    1024**3
+                )
+                state.log.info(
+                    f"Raw rips preserved in _rips/ ({rip_size:.1f} GB). Use --cleanup to remove."
+                )
 
         total_done = len(encode_results)
         final = f"{total_done} episodes"
+
+    if state.CONFIG.get("sync_enabled"):
+        sync_media()
 
     jellyfin_scan_library()
 
@@ -969,11 +1091,11 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
     summary.append("PIPELINE COMPLETE!")
     summary.append(f"  Result: {final}")
     if meta:
-        genres = ', '.join(meta.get('genres', []))
-        creators = ', '.join(meta.get('directors', []))
+        genres = ", ".join(meta.get("genres", []))
+        creators = ", ".join(meta.get("directors", []))
         summary.append(f"  Genres: {genres}")
         if creators:
-            label = 'Created by' if media_type == 'tv' else 'Director(s)'
+            label = "Created by" if media_type == "tv" else "Director(s)"
             summary.append(f"  {label}: {creators}")
     summary.append(f"  Time: {datetime.now():%Y-%m-%d %H:%M:%S}")
     summary.append("=" * 60)
@@ -985,11 +1107,14 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
     state._pipeline_summary = summary
 
     try:
-        subprocess.run([
-            "osascript", "-e",
-            f'display notification "Finished: {title_name}" '
-            f'with title "Blu-ray Pipeline" sound name "Glass"',
-        ])
+        subprocess.run(
+            [
+                "osascript",
+                "-e",
+                f'display notification "Finished: {title_name}" '
+                f'with title "Blu-ray Pipeline" sound name "Glass"',
+            ]
+        )
     except Exception:
         pass
 
@@ -999,6 +1124,7 @@ def _run_pipeline_inner(title_name, year, media_type, meta, disc_info):
 # ============================================================================
 # WATCH MODE
 # ============================================================================
+
 
 def watch_mode():
     """Poll for disc insertion and automatically start the pipeline (legacy)."""
@@ -1030,6 +1156,7 @@ def watch_mode():
 # ============================================================================
 # CONTINUOUS WATCH MODE
 # ============================================================================
+
 
 def _encoder_worker(encode_queue, tui):
     """Long-lived encoder thread: pulls EncodeJobs, encodes, organizes, writes metadata."""
@@ -1077,20 +1204,26 @@ def _encoder_worker(encode_queue, tui):
                 ep_tag = f"S{job.season_num:02d}E{job.episode_num:02d}"
                 encode_name = f"{sanitize_filename(job.title_name)} - {ep_tag}"
 
-                encoded = compress_mkv(job.rip_mkv, encode_name,
-                                       output_dir=CONFIG["rip_dir"])
+                encoded = compress_mkv(job.rip_mkv, encode_name, output_dir=CONFIG["rip_dir"])
                 if not encoded:
                     state.log.error(f"[ENCODE] Failed: {ep_tag}")
                     encode_queue.task_done()
                     continue
 
                 final = organize_tv_episode(
-                    encoded, job.title_name, job.year,
-                    job.season_num, job.episode_num, job.episode_name,
+                    encoded,
+                    job.title_name,
+                    job.year,
+                    job.season_num,
+                    job.episode_num,
+                    job.episode_name,
                 )
                 write_episode_nfo(
-                    job.episode_info, final, job.title_name,
-                    job.season_num, job.episode_num,
+                    job.episode_info,
+                    final,
+                    job.title_name,
+                    job.season_num,
+                    job.episode_num,
                 )
                 state.log.info(f"[ENCODE] Done: {ep_tag} → {final.name}")
 
@@ -1101,28 +1234,43 @@ def _encoder_worker(encode_queue, tui):
             # Write history record
             if final and final.exists():
                 job_encode_elapsed = time.time() - job_encode_start
-                job_enc_gb = final.stat().st_size / (1024 ** 3)
-                job_raw_gb = job_raw_size / (1024 ** 3) if job_raw_size else None
+                job_enc_gb = final.stat().st_size / (1024**3)
+                job_raw_gb = job_raw_size / (1024**3) if job_raw_size else None
                 job_probe = probe_media_file(final)
                 src = job.source_info or {}
                 h_rec = {
-                    "title": job.title_name + (f" S{job.season_num:02d}E{job.episode_num:02d}" if job.job_type == "tv_episode" else ""),
+                    "title": job.title_name
+                    + (
+                        f" S{job.season_num:02d}E{job.episode_num:02d}"
+                        if job.job_type == "tv_episode"
+                        else ""
+                    ),
                     "year": job.year,
                     "media_type": job.job_type.replace("tv_episode", "tv"),
                     "disc_type": src.get("disc_type"),
-                    "resolution": f"{src.get('width', '')}x{src.get('height', '')}" if src.get("width") else None,
+                    "resolution": f"{src.get('width', '')}x{src.get('height', '')}"
+                    if src.get("width")
+                    else None,
                     "date": datetime.now().isoformat(timespec="seconds"),
                     "rip_time_min": None,
                     "encode_time_min": int(job_encode_elapsed // 60),
                     "raw_size_gb": round(job_raw_gb, 1) if job_raw_gb else None,
                     "encoded_size_gb": round(job_enc_gb, 1),
-                    "compression_pct": round((1 - job_enc_gb / job_raw_gb) * 100) if job_raw_gb and job_raw_gb > 0 else None,
-                    "video_codec": job_probe.get("video_codec", "").upper() + (" " + job_probe.get("video_profile", "")).rstrip() if job_probe else None,
+                    "compression_pct": round((1 - job_enc_gb / job_raw_gb) * 100)
+                    if job_raw_gb and job_raw_gb > 0
+                    else None,
+                    "video_codec": job_probe.get("video_codec", "").upper()
+                    + (" " + job_probe.get("video_profile", "")).rstrip()
+                    if job_probe
+                    else None,
                     "hdr": job_probe.get("hdr") if job_probe else None,
                     "audio": " + ".join(
-                        t["codec"].upper() + (" " + t["layout"] if t["layout"] else f" {t['channels']}ch")
+                        t["codec"].upper()
+                        + (" " + t["layout"] if t["layout"] else f" {t['channels']}ch")
                         for t in job_probe.get("audio_tracks", [])
-                    ) if job_probe else None,
+                    )
+                    if job_probe
+                    else None,
                     "encoder": job.encoder_config.get("encoder"),
                     "quality_rf": job.encoder_config.get("quality_rf"),
                     "episodes": 1 if job.job_type == "tv_episode" else None,
@@ -1140,8 +1288,17 @@ def _encoder_worker(encode_queue, tui):
             encode_queue.task_done()
 
 
-def _rip_tv_to_queue(title_name, year, season_num, start_episode,
-                     episodes_info, metadata, encoder_snap, encode_queue, tui):
+def _rip_tv_to_queue(
+    title_name,
+    year,
+    season_num,
+    start_episode,
+    episodes_info,
+    metadata,
+    encoder_snap,
+    encode_queue,
+    tui,
+):
     """Rip TV episodes one at a time and push each to the encode queue."""
     makemkv = CONFIG["makemkv_bin"]
     min_length = CONFIG["min_episode_length"]
@@ -1150,7 +1307,7 @@ def _rip_tv_to_queue(title_name, year, season_num, start_episode,
     rip_out.mkdir(parents=True, exist_ok=True)
 
     state.log.info("Scanning disc for TV episodes...")
-    scan = run_cmd([makemkv, "-r", "--minlength=0", "info", "disc:0"], timeout=300)
+    scan = run_cmd([makemkv, "-r", "--minlength=0", "info", "disc:0"], timeout=600)
     if scan is None or scan.returncode != 0:
         state.log.error("Failed to scan disc.")
         return False
@@ -1187,7 +1344,7 @@ def _rip_tv_to_queue(title_name, year, season_num, start_episode,
 
         name = attrs.get(2, f"Title {tid}")
         size_bytes = int(attrs.get(11, 0))
-        size_gb = size_bytes / (1024 ** 3) if size_bytes else 0
+        size_gb = size_bytes / (1024**3) if size_bytes else 0
         state.log.info(f"  Title {tid}: {name} — {duration_str} ({size_gb:.1f} GB)")
 
         if seconds >= min_length:
@@ -1199,11 +1356,15 @@ def _rip_tv_to_queue(title_name, year, season_num, start_episode,
 
     episode_candidates.sort(key=lambda x: x[0])
 
-    # Filter out "play all" titles
     if len(episode_candidates) > 2:
-        durations = [c[1] for c in episode_candidates]
-        avg_duration = sum(durations) / len(durations)
-        filtered = [c for c in episode_candidates if c[1] < avg_duration * 1.8]
+        sorted_durs = sorted(c[1] for c in episode_candidates)
+        mid = len(sorted_durs) // 2
+        median_dur = (
+            sorted_durs[mid]
+            if len(sorted_durs) % 2 == 1
+            else (sorted_durs[mid - 1] + sorted_durs[mid]) / 2
+        )
+        filtered = [c for c in episode_candidates if c[1] <= median_dur * 2.0]
         if len(filtered) >= 2:
             removed = len(episode_candidates) - len(filtered)
             if removed > 0:
@@ -1250,9 +1411,14 @@ def _rip_tv_to_queue(title_name, year, season_num, start_episode,
 
         returncode, _stderr = run_cmd_progress(
             [
-                makemkv, "-r", "mkv", "disc:0",
-                str(tid), str(rip_out),
-                "--minlength=0", "--progress=-stdout",
+                makemkv,
+                "-r",
+                "mkv",
+                "disc:0",
+                str(tid),
+                str(rip_out),
+                "--minlength=0",
+                "--progress=-stdout",
             ],
             timeout=3600,
             progress_handler=makemkv_progress,
@@ -1272,7 +1438,7 @@ def _rip_tv_to_queue(title_name, year, season_num, start_episode,
         mkv_files = sorted(rip_out.glob("*.mkv"), key=lambda f: f.stat().st_mtime)
         if mkv_files:
             latest = mkv_files[-1]
-            size_gb = latest.stat().st_size / (1024 ** 3)
+            size_gb = latest.stat().st_size / (1024**3)
             state.log.info(f"  Ripped: {latest.name} ({size_gb:.1f} GB) → queued for encode")
             rip_count += 1
 
@@ -1365,16 +1531,17 @@ def watch_mode_continuous():
                         write_nfo(job.metadata, final.parent, folder_name)
                         download_artwork(job.metadata, final.parent)
 
-                    rip_size = job.rip_mkv.stat().st_size / (1024 ** 3) if job.rip_mkv.exists() else 0
+                    rip_size = job.rip_mkv.stat().st_size / (1024**3) if job.rip_mkv.exists() else 0
                     state.log.info(f"[ENCODE] Done: {final.name}")
-                    state.log.info(f"  Raw rip preserved ({rip_size:.1f} GB). Use --cleanup to remove.")
+                    state.log.info(
+                        f"  Raw rip preserved ({rip_size:.1f} GB). Use --cleanup to remove."
+                    )
 
                 elif job.job_type == "tv_episode":
                     ep_tag = f"S{job.season_num:02d}E{job.episode_num:02d}"
                     encode_name = f"{sanitize_filename(job.title_name)} - {ep_tag}"
 
-                    encoded = compress_mkv(job.rip_mkv, encode_name,
-                                           output_dir=CONFIG["rip_dir"])
+                    encoded = compress_mkv(job.rip_mkv, encode_name, output_dir=CONFIG["rip_dir"])
                     if not encoded:
                         state.log.error(f"[ENCODE] Failed: {ep_tag}")
                         if tui and tui.enabled:
@@ -1383,12 +1550,19 @@ def watch_mode_continuous():
                         continue
 
                     final = organize_tv_episode(
-                        encoded, job.title_name, job.year,
-                        job.season_num, job.episode_num, job.episode_name,
+                        encoded,
+                        job.title_name,
+                        job.year,
+                        job.season_num,
+                        job.episode_num,
+                        job.episode_name,
                     )
                     write_episode_nfo(
-                        job.episode_info, final, job.title_name,
-                        job.season_num, job.episode_num,
+                        job.episode_info,
+                        final,
+                        job.title_name,
+                        job.season_num,
+                        job.episode_num,
                     )
                     state.log.info(f"[ENCODE] Done: {ep_tag} → {final.name}")
 
@@ -1400,28 +1574,43 @@ def watch_mode_continuous():
                 # Write history record
                 if final and final.exists():
                     wm_encode_elapsed = time.time() - wm_encode_start
-                    wm_enc_gb = final.stat().st_size / (1024 ** 3)
-                    wm_raw_gb = wm_raw_size / (1024 ** 3) if wm_raw_size else None
+                    wm_enc_gb = final.stat().st_size / (1024**3)
+                    wm_raw_gb = wm_raw_size / (1024**3) if wm_raw_size else None
                     wm_probe = probe_media_file(final)
                     wm_src = job.source_info or {}
                     wm_rec = {
-                        "title": job.title_name + (f" S{job.season_num:02d}E{job.episode_num:02d}" if job.job_type == "tv_episode" else ""),
+                        "title": job.title_name
+                        + (
+                            f" S{job.season_num:02d}E{job.episode_num:02d}"
+                            if job.job_type == "tv_episode"
+                            else ""
+                        ),
                         "year": job.year,
                         "media_type": job.job_type.replace("tv_episode", "tv"),
                         "disc_type": wm_src.get("disc_type"),
-                        "resolution": f"{wm_src.get('width', '')}x{wm_src.get('height', '')}" if wm_src.get("width") else None,
+                        "resolution": f"{wm_src.get('width', '')}x{wm_src.get('height', '')}"
+                        if wm_src.get("width")
+                        else None,
                         "date": datetime.now().isoformat(timespec="seconds"),
                         "rip_time_min": None,
                         "encode_time_min": int(wm_encode_elapsed // 60),
                         "raw_size_gb": round(wm_raw_gb, 1) if wm_raw_gb else None,
                         "encoded_size_gb": round(wm_enc_gb, 1),
-                        "compression_pct": round((1 - wm_enc_gb / wm_raw_gb) * 100) if wm_raw_gb and wm_raw_gb > 0 else None,
-                        "video_codec": wm_probe.get("video_codec", "").upper() + (" " + wm_probe.get("video_profile", "")).rstrip() if wm_probe else None,
+                        "compression_pct": round((1 - wm_enc_gb / wm_raw_gb) * 100)
+                        if wm_raw_gb and wm_raw_gb > 0
+                        else None,
+                        "video_codec": wm_probe.get("video_codec", "").upper()
+                        + (" " + wm_probe.get("video_profile", "")).rstrip()
+                        if wm_probe
+                        else None,
                         "hdr": wm_probe.get("hdr") if wm_probe else None,
                         "audio": " + ".join(
-                            t["codec"].upper() + (" " + t["layout"] if t["layout"] else f" {t['channels']}ch")
+                            t["codec"].upper()
+                            + (" " + t["layout"] if t["layout"] else f" {t['channels']}ch")
                             for t in wm_probe.get("audio_tracks", [])
-                        ) if wm_probe else None,
+                        )
+                        if wm_probe
+                        else None,
                         "encoder": job.encoder_config.get("encoder"),
                         "quality_rf": job.encoder_config.get("quality_rf"),
                         "episodes": 1 if job.job_type == "tv_episode" else None,
@@ -1484,14 +1673,22 @@ def watch_mode_continuous():
                     tui.set_metadata(title_name, year, media_type)
                     poster_path = meta.get("poster_path") if meta else None
                     if poster_path:
-                        art = poster_to_ascii(poster_path)
-                        if art:
-                            tui.set_poster(art)
+                        _wm_poster_art = [None]
+                        _wm_tui_ref = tui
+
+                        def _wm_load_poster():
+                            _wm_poster_art[0] = poster_to_ascii(poster_path)
+                            if _wm_tui_ref and _wm_tui_ref.enabled and _wm_poster_art[0]:
+                                _wm_tui_ref.set_poster(_wm_poster_art[0])
+
+                        threading.Thread(target=_wm_load_poster, daemon=True).start()
                     tui.set_disc_status("ripping", title_name)
                     tui.start_disc_timer()
 
-                state.log.info(f"Starting pipeline for [{media_type.upper()}]: {title_name}"
-                               + (f" ({year})" if year else ""))
+                state.log.info(
+                    f"Starting pipeline for [{media_type.upper()}]: {title_name}"
+                    + (f" ({year})" if year else "")
+                )
 
                 if media_type == "movie":
                     # Rip movie
@@ -1500,11 +1697,13 @@ def watch_mode_continuous():
                     if tui and tui.enabled:
                         tui.add_queue_item(job_id, display_label, status="ripping")
                         tui.update_rip(0.0, task="Main feature")
+                    pre_rip_snap = snapshot_encoder_config()
                     rip_mkv, source_info = rip_disc(title_name)
 
                     if not rip_mkv or state.is_shutdown_requested():
                         if not rip_mkv:
                             state.log.error("Rip failed. Ejecting and resuming watch.")
+                        restore_encoder_config(pre_rip_snap)
                         if tui and tui.enabled:
                             tui.update_queue_item(job_id, "failed")
                         eject_disc()
@@ -1550,8 +1749,17 @@ def watch_mode_continuous():
                 else:
                     # TV show
                     season_num = disc_info.get("season") or 1
-                    ep_start = disc_info.get("start_episode") or 1
                     disc_num_watch = disc_info.get("disc")
+                    if (
+                        disc_info.get("start_episode") is None
+                        and disc_num_watch
+                        and disc_num_watch > 1
+                    ):
+                        state.log.warning(
+                            f"Warning: disc episode count for disc {disc_num_watch - 1} not found in cache"
+                            f" — defaulting to episode 1. Re-rip prior discs to fix episode numbering."
+                        )
+                    ep_start = disc_info.get("start_episode") or 1
 
                     episodes_info = []
                     if meta and meta.get("tmdb_id"):
@@ -1563,8 +1771,15 @@ def watch_mode_continuous():
                     # Rip episodes one at a time, pushing to queue
                     # _rip_tv_to_queue handles its own auto_tune and snapshots
                     ok = _rip_tv_to_queue(
-                        title_name, year, season_num, ep_start,
-                        episodes_info, meta, encoder_snap, encode_q, tui,
+                        title_name,
+                        year,
+                        season_num,
+                        ep_start,
+                        episodes_info,
+                        meta,
+                        encoder_snap,
+                        encode_q,
+                        tui,
                     )
 
                     if disc_num_watch is not None and ok:
