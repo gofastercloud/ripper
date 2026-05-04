@@ -150,21 +150,25 @@ def auto_tune_for_source(source_info):
         state.log.info("  RF: user override (--quality)")
 
     CONFIG["encoder"] = "vt_h265_10bit"
-    CONFIG["encoder_preset"] = "balanced"
     CONFIG["encoder_level"] = "auto"
     CONFIG["hq_mode"] = False
 
     if disc_type == "dvd":
+        CONFIG["encoder_preset"] = "balanced"
         CONFIG["deinterlace"] = True
         state.log.info(
-            f"  Auto-tuned: DVD mode (VideoToolbox @ RF {CONFIG['quality_rf']}, deinterlace on)"
+            f"  Auto-tuned: DVD mode (VideoToolbox balanced @ RF {CONFIG['quality_rf']}, deinterlace on)"
         )
     elif disc_type == "bluray":
+        CONFIG["encoder_preset"] = "balanced"
         CONFIG["deinterlace"] = False
-        state.log.info(f"  Auto-tuned: Blu-ray mode (VideoToolbox @ RF {CONFIG['quality_rf']})")
+        state.log.info(
+            f"  Auto-tuned: Blu-ray mode (VideoToolbox balanced @ RF {CONFIG['quality_rf']})"
+        )
     elif disc_type == "uhd":
+        CONFIG["encoder_preset"] = "quality"
         CONFIG["deinterlace"] = False
-        state.log.info(f"  Auto-tuned: UHD mode (VideoToolbox @ RF {CONFIG['quality_rf']})")
+        state.log.info(f"  Auto-tuned: UHD mode (VideoToolbox quality @ RF {CONFIG['quality_rf']})")
         state.log.info("  HDR: automatic passthrough (HDR10/Dolby Vision preserved by HandBrake)")
     else:
         state.log.info("  Unknown source — using default settings")
