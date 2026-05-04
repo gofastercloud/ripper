@@ -3,6 +3,7 @@
 import io
 import logging
 import os
+import shutil
 import sys
 import threading
 import time
@@ -418,7 +419,7 @@ class RipperTUI:
     @staticmethod
     def _bar_string(pct, color, width=None):
         if width is None:
-            width = max(20, os.get_terminal_size(fallback=(80, 24)).columns // 4)
+            width = max(20, shutil.get_terminal_size(fallback=(80, 24)).columns // 4)
         filled = int(width * pct / 100)
         empty = width - filled
         return f"[{color}]{'━' * filled}[/][dim]{'─' * empty}[/]"

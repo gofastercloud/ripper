@@ -650,7 +650,7 @@ def get_disc_metadata(
             result["media_type"] = "tv"
             tmdb_id = cached.get("tmdb_id")
             if tmdb_id:
-                meta = tmdb_search_tv(cached["title"])
+                meta = tmdb_search_tv(cached["title"], year=cached.get("year"))
                 if meta:
                     result["metadata"] = meta
             # Don't auto-apply the cached season — ask the user below
@@ -664,9 +664,9 @@ def get_disc_metadata(
             if tmdb_id:
                 mtype = cached.get("media_type", "movie")
                 if mtype == "tv":
-                    meta = tmdb_search_tv(cached["title"])
+                    meta = tmdb_search_tv(cached["title"], year=cached.get("year"))
                 else:
-                    meta = tmdb_search(cached["title"])
+                    meta = tmdb_search(cached["title"], year=cached.get("year"))
                 if meta:
                     result["metadata"] = meta
             # Auto-compute start_episode from disc map for cache-hit TV discs
