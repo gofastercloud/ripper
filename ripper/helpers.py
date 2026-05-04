@@ -252,15 +252,17 @@ def sync_media():
             ok = False
             continue
 
-        # Post-transfer verification: dry-run to confirm no pending changes remain
+        # Post-transfer verification: dry-run with --itemize-changes only outputs lines
+        # for items that would be transferred; empty output = remote is up to date.
+        # No -v to avoid verbose header/footer that would trigger false positives.
         verify = run_cmd(
-            ["rsync", "-avz", "--checksum", "--dry-run", "--itemize-changes", f"{local}/", dest],
+            ["rsync", "-az", "--checksum", "--dry-run", "--itemize-changes", f"{local}/", dest],
             capture=True,
         )
         if verify is None or verify.returncode != 0:
             state.log.warning(f"Sync: {subdir}/ verification check failed (rsync error)")
             ok = False
-        elif verify.stdout.strip():
+        elif any(line.startswith((">", "<")) for line in verify.stdout.splitlines()):
             state.log.warning("Sync: verification failed — remote may be incomplete")
             ok = False
 
