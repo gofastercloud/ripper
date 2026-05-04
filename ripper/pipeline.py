@@ -30,6 +30,7 @@ from ripper.media import (
     log_encode_stats,
     makemkv_progress,
     probe_media_file,
+    select_audio_tracks,
 )
 from ripper.metadata import (
     download_artwork,
