@@ -48,6 +48,7 @@ CONFIG = state.CONFIG
 # SIGNAL HANDLING
 # ============================================================================
 
+
 def _signal_handler(signum, frame):
     """Handle Ctrl+C gracefully."""
     if state.is_shutdown_requested():
@@ -71,6 +72,7 @@ signal.signal(signal.SIGTERM, _signal_handler)
 # ============================================================================
 # DRIVE DETECTION
 # ============================================================================
+
 
 def check_drive():
     """Detect the Blu-ray drive and check LibreDrive / UHD compatibility."""
@@ -143,6 +145,7 @@ def check_drive():
 # MAIN
 # ============================================================================
 
+
 def main():
     # Pre-parse just --init, --config, --show-config before full setup
     pre = argparse.ArgumentParser(add_help=False)
@@ -163,11 +166,16 @@ def main():
         load_config(pre_args.config)
 
     if pre_args.show_config:
-        print(json.dumps(
-            {k: CONFIG[k] for k in sorted(_CONFIGURABLE_KEYS)
-             if k in CONFIG and CONFIG[k] is not None},
-            indent=2,
-        ))
+        print(
+            json.dumps(
+                {
+                    k: CONFIG[k]
+                    for k in sorted(_CONFIGURABLE_KEYS)
+                    if k in CONFIG and CONFIG[k] is not None
+                },
+                indent=2,
+            )
+        )
         print(f"\nConfig file: {config_file}")
         return
 
@@ -204,28 +212,59 @@ config:
 
     parser.add_argument("--tv", action="store_true", help="Force TV show mode")
     parser.add_argument("--season", "-s", type=int, help="Season number (for TV shows)")
-    parser.add_argument("--episode", "-e", type=int, default=None,
-                        help="Starting episode number (default: auto-detect from disc map, else 1)")
-    parser.add_argument("--disc", type=int, default=None,
-                        help="Disc number for multi-disc TV sets (e.g. --disc 2)")
+    parser.add_argument(
+        "--episode",
+        "-e",
+        type=int,
+        default=None,
+        help="Starting episode number (default: auto-detect from disc map, else 1)",
+    )
+    parser.add_argument(
+        "--disc", type=int, default=None, help="Disc number for multi-disc TV sets (e.g. --disc 2)"
+    )
 
     parser.add_argument("--check-drive", action="store_true", help="Only check drive compatibility")
-    parser.add_argument("--watch", "-w", action="store_true", help="Watch for disc insertion and auto-rip")
+    parser.add_argument(
+        "--watch", "-w", action="store_true", help="Watch for disc insertion and auto-rip"
+    )
     parser.add_argument("--rip-only", action="store_true", help="Only rip, don't compress")
-    parser.add_argument("--compress-only", metavar="MKV_PATH", help="Only compress an existing MKV file")
+    parser.add_argument(
+        "--compress-only", metavar="MKV_PATH", help="Only compress an existing MKV file"
+    )
 
-    parser.add_argument("--hq", action="store_true", help="Use software x265 encoder (slower, best quality)")
+    parser.add_argument(
+        "--hq", action="store_true", help="Use software x265 encoder (slower, best quality)"
+    )
     parser.add_argument("--grain", action="store_true", help="Use x265 'grain' tune (implies --hq)")
-    parser.add_argument("--quality", "-q", type=int, help=f"Override RF quality value (default: {CONFIG['quality_rf']})")
+    parser.add_argument(
+        "--quality",
+        "-q",
+        type=int,
+        help=f"Override RF quality value (default: {CONFIG['quality_rf']})",
+    )
 
-    parser.add_argument("--status", action="store_true", help="Check status of drive, Jellyfin, and external storage")
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Check status of drive, Jellyfin, and external storage",
+    )
     parser.add_argument("--scan", action="store_true", help="Trigger a Jellyfin library scan")
     parser.add_argument("--clear-cache", action="store_true", help="Clear the metadata cache")
-    parser.add_argument("--cleanup", action="store_true", help="Delete preserved raw rips to free space")
+    parser.add_argument(
+        "--cleanup", action="store_true", help="Delete preserved raw rips to free space"
+    )
     parser.add_argument("--reencode", metavar="RIP_DIR", help="Re-encode from existing rips")
-    parser.add_argument("--verify-rips", metavar="RIP_DIR", help="Verify rip integrity using MD5 hashes")
-    parser.add_argument("--repair", action="store_true", help="Scan library for missing artwork/NFO and re-fetch")
+    parser.add_argument(
+        "--verify-rips", metavar="RIP_DIR", help="Verify rip integrity using MD5 hashes"
+    )
+    parser.add_argument(
+        "--repair", action="store_true", help="Scan library for missing artwork/NFO and re-fetch"
+    )
     parser.add_argument("--history", action="store_true", help="Show rip history")
+    parser.add_argument("--sync", action="store_true", help="Sync encoded files to remote host now")
+    parser.add_argument(
+        "--no-sync", action="store_true", dest="no_sync", help="Skip rsync after this rip"
+    )
 
     args = parser.parse_args()
 
@@ -268,6 +307,13 @@ config:
         show_history()
         return
 
+    if args.sync:
+        sync_media()
+        return
+
+    if args.no_sync:
+        CONFIG["sync_enabled"] = False
+
     if args.verify_rips:
         rip_dir = Path(args.verify_rips)
         if not rip_dir.exists():
@@ -294,7 +340,9 @@ config:
             state.log.info(f"  Verifying MD5: {entry['filename']}...")
             actual_hash = hash_file(fpath)
             if actual_hash != entry["md5"]:
-                state.log.error(f"  HASH MISMATCH: {entry['filename']} (expected {entry['md5']}, got {actual_hash})")
+                state.log.error(
+                    f"  HASH MISMATCH: {entry['filename']} (expected {entry['md5']}, got {actual_hash})"
+                )
                 all_ok = False
             else:
                 state.log.info(f"  OK: {entry['filename']}")

@@ -93,8 +93,8 @@ def run_cmd_progress(cmd, timeout=None, progress_handler=None):
 
 def sanitize_filename(name):
     """Clean a string for use as a filename."""
-    name = re.sub(r'[<>:"/\\|?*]', '', name)
-    name = re.sub(r'\s+', ' ', name).strip()
+    name = re.sub(r'[<>:"/\\|?*]', "", name)
+    name = re.sub(r"\s+", " ", name).strip()
     return name
 
 
@@ -121,7 +121,7 @@ def eject_disc():
                     dev = line.split(" on ")[0].strip()
                     if dev.startswith("/dev/"):
                         # Unmount the disk (not just the partition)
-                        disk_dev = re.sub(r's\d+$', '', dev)
+                        disk_dev = re.sub(r"s\d+$", "", dev)
                         state.log.info(f"  Unmounting {disk_dev}...")
                         run_cmd(["diskutil", "unmountDisk", "force", disk_dev], timeout=10)
     except Exception as e:
@@ -143,7 +143,7 @@ def check_external_drive():
         state.log.error(f"External drive not found at {base}")
         state.log.error("Make sure EXTNVMESSD1 is connected and mounted.")
         return False
-    free_gb = shutil.disk_usage(base).free / (1024 ** 3)
+    free_gb = shutil.disk_usage(base).free / (1024**3)
     state.log.info(f"External drive mounted. Free space: {free_gb:.1f} GB")
     if free_gb < 80:
         state.log.warning("Low disk space! A 4K rip + encode can need 60-100 GB temporarily.")
@@ -163,7 +163,7 @@ def validate_api_keys():
         state.log.error("TMDB_API_KEY is not set.")
         state.log.error("  1. Sign up at themoviedb.org")
         state.log.error("  2. Go to Settings > API > copy your v3 key")
-        state.log.error("  3. export TMDB_API_KEY=\"your_key\"")
+        state.log.error('  3. export TMDB_API_KEY="your_key"')
         ok = False
     else:
         try:
@@ -191,7 +191,7 @@ def validate_api_keys():
     if not jf_key:
         state.log.warning("JELLYFIN_API_KEY is not set — library auto-scan disabled.")
         state.log.warning("  Dashboard > API Keys > create one, then:")
-        state.log.warning("  export JELLYFIN_API_KEY=\"your_key\"")
+        state.log.warning('  export JELLYFIN_API_KEY="your_key"')
     else:
         try:
             url = f"{jf_url}/System/Info"
@@ -217,6 +217,57 @@ def validate_api_keys():
             state.log.warning(f"Jellyfin not reachable at {jf_url} — is it running?")
             state.log.warning("  Library scan will be skipped.")
 
+    return ok
+
+
+def sync_media():
+    """Rsync Movies/ and Shows/ to the configured remote media server."""
+    host = CONFIG.get("sync_host", "")
+    user = CONFIG.get("sync_user", "")
+    remote_path = CONFIG.get("sync_remote_path", "/srv/media").rstrip("/")
+    output_base = CONFIG.get("output_base", "")
+
+    if not host:
+        state.log.warning("Sync: sync_host not configured — run --init to set it up")
+        return False
+    if not output_base:
+        state.log.warning("Sync: output_base not configured")
+        return False
+
+    remote = f"{user}@{host}" if user else host
+    ok = True
+    for subdir in ("Movies", "Shows"):
+        local = Path(output_base) / subdir
+        if not local.exists():
+            continue
+        dest = f"{remote}:{remote_path}/{subdir}/"
+        state.log.info(f"Syncing {subdir}/ → {dest}")
+        result = run_cmd(
+            ["rsync", "-avz", "--checksum", "--delete", "--progress", f"{local}/", dest],
+            capture=False,
+        )
+        if result is None or result.returncode != 0:
+            code = result.returncode if result else "n/a"
+            state.log.warning(f"Sync: {subdir}/ failed (exit {code})")
+            ok = False
+            continue
+
+        # Post-transfer verification: dry-run with --itemize-changes only outputs lines
+        # for items that would be transferred; empty output = remote is up to date.
+        # No -v to avoid verbose header/footer that would trigger false positives.
+        verify = run_cmd(
+            ["rsync", "-az", "--checksum", "--dry-run", "--itemize-changes", f"{local}/", dest],
+            capture=True,
+        )
+        if verify is None or verify.returncode != 0:
+            state.log.warning(f"Sync: {subdir}/ verification check failed (rsync error)")
+            ok = False
+        elif any(line.startswith((">", "<")) for line in verify.stdout.splitlines()):
+            state.log.warning("Sync: verification failed — remote may be incomplete")
+            ok = False
+
+    if ok:
+        state.log.info("Sync complete.")
     return ok
 
 

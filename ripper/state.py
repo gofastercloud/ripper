@@ -21,24 +21,23 @@ CONFIG = {
     "tv_encode_dir": None,
     "log_dir": None,
     "metadata_cache": None,
-
+    # External tool paths
+    "ffprobe_bin": None,
     # MakeMKV
     "makemkv_bin": None,
     "min_title_length": 1200,
     "min_episode_length": 600,
-
     # HandBrake — VideoToolbox hardware encoding by default
     "handbrake_bin": None,
     "encoder": "vt_h265_10bit",
     "quality_rf": 55,
-    "encoder_preset": "quality",
+    "encoder_preset": "balanced",
     "encoder_tune": None,
     "encoder_profile": "main10",
     "encoder_level": "auto",
     "hq_mode": False,
     "deinterlace": False,
     "output_format": "mkv",
-
     # Auto-optimized encoding — set by viewing profile
     "viewing_profile": "mixed",
     "quality_rf_dvd": 60,
@@ -46,16 +45,18 @@ CONFIG = {
     "quality_rf_uhd": 50,
     "audio_mode": "copy,aac",
     "audio_lang": "eng,und",
-
     # Polling interval for --watch mode (seconds)
     "poll_interval": 10,
-
     # TMDb API
     "tmdb_api_key": "",
-
     # Jellyfin integration
     "jellyfin_url": "http://localhost:8096",
     "jellyfin_api_key": "",
+    # Rsync sync to remote media server
+    "sync_enabled": False,
+    "sync_host": "",
+    "sync_user": "",
+    "sync_remote_path": "/srv/media",
 }
 
 # Global TUI instance (None when TUI is disabled)

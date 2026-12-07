@@ -42,7 +42,7 @@ def makemkv_progress(line):
 def handbrake_progress(line):
     """Parse HandBrake CLI progress output."""
     if "Encoding:" in line and "%" in line:
-        match = re.search(r'(\d+\.\d+)\s*%.*?ETA\s*(\d+h\d+m\d+s)', line)
+        match = re.search(r"(\d+\.\d+)\s*%.*?ETA\s*(\d+h\d+m\d+s)", line)
         if match:
             pct = float(match.group(1))
             eta = match.group(2)
@@ -51,7 +51,7 @@ def handbrake_progress(line):
             else:
                 print(f"\r  Encoding: {pct:5.1f}% — ETA {eta}  ", end="", flush=True)
         else:
-            match = re.search(r'(\d+\.\d+)\s*%', line)
+            match = re.search(r"(\d+\.\d+)\s*%", line)
             if match:
                 pct = float(match.group(1))
                 if state.tui and state.tui.enabled:
@@ -92,7 +92,7 @@ def detect_source_format(scan_output):
                 info["disc_type"] = "bluray"
 
         if "SINFO:" in line:
-            res_match = re.search(r'(\d{3,5})x(\d{3,5})', line)
+            res_match = re.search(r"(\d{3,5})x(\d{3,5})", line)
             if res_match:
                 w, h = int(res_match.group(1)), int(res_match.group(2))
                 pixels = w * h
@@ -150,28 +150,40 @@ def auto_tune_for_source(source_info):
         state.log.info("  RF: user override (--quality)")
 
     CONFIG["encoder"] = "vt_h265_10bit"
-    CONFIG["encoder_preset"] = "quality"
     CONFIG["encoder_level"] = "auto"
     CONFIG["hq_mode"] = False
 
     if disc_type == "dvd":
+        CONFIG["encoder_preset"] = "balanced"
         CONFIG["deinterlace"] = True
-        state.log.info(f"  Auto-tuned: DVD mode (VideoToolbox @ RF {CONFIG['quality_rf']}, deinterlace on)")
+        state.log.info(
+            f"  Auto-tuned: DVD mode (VideoToolbox balanced @ RF {CONFIG['quality_rf']}, deinterlace on)"
+        )
     elif disc_type == "bluray":
+        CONFIG["encoder_preset"] = "balanced"
         CONFIG["deinterlace"] = False
-        state.log.info(f"  Auto-tuned: Blu-ray mode (VideoToolbox @ RF {CONFIG['quality_rf']})")
+        state.log.info(
+            f"  Auto-tuned: Blu-ray mode (VideoToolbox balanced @ RF {CONFIG['quality_rf']})"
+        )
     elif disc_type == "uhd":
+        CONFIG["encoder_preset"] = "quality"
         CONFIG["deinterlace"] = False
-        state.log.info(f"  Auto-tuned: UHD mode (VideoToolbox @ RF {CONFIG['quality_rf']})")
+        state.log.info(f"  Auto-tuned: UHD mode (VideoToolbox quality @ RF {CONFIG['quality_rf']})")
         state.log.info("  HDR: automatic passthrough (HDR10/Dolby Vision preserved by HandBrake)")
     else:
         state.log.info("  Unknown source — using default settings")
 
     if state.tui and state.tui.enabled:
         is_hq = CONFIG.get("hq_mode", False)
-        enc_label = f"x265 RF {CONFIG['quality_rf']}" if is_hq else f"VideoToolbox RF {CONFIG['quality_rf']}"
+        enc_label = (
+            f"x265 RF {CONFIG['quality_rf']}"
+            if is_hq
+            else f"VideoToolbox RF {CONFIG['quality_rf']}"
+        )
         state.tui.set_metadata(
-            state.tui.title, state.tui.year, state.tui.media_type,
+            state.tui.title,
+            state.tui.year,
+            state.tui.media_type,
             source_format=f"{disc_type.upper()} {res_str}",
             encoder_mode=enc_label,
         )
@@ -186,12 +198,18 @@ def probe_media_file(file_path):
     try:
         result = subprocess.run(
             [
-                ffprobe, "-v", "quiet",
-                "-print_format", "json",
-                "-show_format", "-show_streams",
+                ffprobe,
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
                 str(file_path),
             ],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
         if result.returncode != 0:
             state.log.warning(f"ffprobe failed (exit {result.returncode})")
@@ -238,12 +256,14 @@ def probe_media_file(file_path):
     for s in streams:
         if s.get("codec_type") != "audio":
             continue
-        audio_tracks.append({
-            "codec": s.get("codec_name", "unknown"),
-            "channels": s.get("channels", 0),
-            "layout": s.get("channel_layout", ""),
-            "language": s.get("tags", {}).get("language", ""),
-        })
+        audio_tracks.append(
+            {
+                "codec": s.get("codec_name", "unknown"),
+                "channels": s.get("channels", 0),
+                "layout": s.get("channel_layout", ""),
+                "language": s.get("tags", {}).get("language", ""),
+            }
+        )
 
     return {
         "video_codec": video.get("codec_name", "unknown"),
@@ -257,6 +277,62 @@ def probe_media_file(file_path):
         "duration_seconds": float(fmt.get("duration", 0)),
         "bitrate_kbps": int(fmt.get("bit_rate", 0)) // 1000,
     }
+
+
+def select_audio_tracks(mkv_path):
+    """Return 1-based audio track indices for HandBrake, excluding commentary and description tracks.
+
+    Falls back to [1] if ffprobe is unavailable or no matching tracks are found.
+    """
+    ffprobe = CONFIG.get("ffprobe_bin", "")
+    if not ffprobe:
+        return [1]
+
+    langs = set(CONFIG.get("audio_lang", "eng,und").split(","))
+
+    try:
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_streams",
+                "-select_streams",
+                "a",
+                str(mkv_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode != 0:
+            return [1]
+        streams = json.loads(result.stdout).get("streams", [])
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return [1]
+
+    selected = []
+    skipped = []
+    for i, s in enumerate(streams, start=1):
+        lang = s.get("tags", {}).get("language", "und")
+        if lang not in langs:
+            continue
+        title = s.get("tags", {}).get("title", "").lower()
+        disp = s.get("disposition", {})
+        if disp.get("comment", 0) or "commentary" in title:
+            skipped.append(f"track {i} (commentary)")
+            continue
+        if disp.get("visual_impaired", 0) or "description" in title or "descriptive" in title:
+            skipped.append(f"track {i} (audio description)")
+            continue
+        selected.append(i)
+
+    if skipped:
+        state.log.info(f"  Audio: skipped {', '.join(skipped)}")
+
+    return selected if selected else [1]
 
 
 def log_encode_stats(probe_result, raw_size_bytes=None):
@@ -295,11 +371,13 @@ def log_encode_stats(probe_result, raw_size_bytes=None):
         lines.append(f"    Audio:  {' + '.join(parts)}")
 
     out_bytes = probe_result["file_size_bytes"]
-    out_gb = out_bytes / (1024 ** 3)
+    out_gb = out_bytes / (1024**3)
     if raw_size_bytes and raw_size_bytes > 0:
-        raw_gb = raw_size_bytes / (1024 ** 3)
+        raw_gb = raw_size_bytes / (1024**3)
         reduction = (1 - out_bytes / raw_size_bytes) * 100
-        lines.append(f"    Size:   {out_gb:.1f} GB (was {raw_gb:.1f} GB — {reduction:.0f}% smaller)")
+        lines.append(
+            f"    Size:   {out_gb:.1f} GB (was {raw_gb:.1f} GB — {reduction:.0f}% smaller)"
+        )
     else:
         lines.append(f"    Size:   {out_gb:.1f} GB")
 

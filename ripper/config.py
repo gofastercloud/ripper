@@ -14,34 +14,75 @@ CONFIG_PATH = Path.home() / ".config" / "ripper" / "config.json"
 
 # Viewing profiles: per-source RF and audio settings
 _VIEWING_PROFILES = {
-    "oled":   {"quality_rf_uhd": 48, "quality_rf_bd": 50, "quality_rf_dvd": 58, "audio_mode": "copy,aac"},
-    "led":    {"quality_rf_uhd": 50, "quality_rf_bd": 52, "quality_rf_dvd": 60, "audio_mode": "copy,aac"},
-    "tablet": {"quality_rf_uhd": 55, "quality_rf_bd": 55, "quality_rf_dvd": 62, "audio_mode": "aac"},
-    "phone":  {"quality_rf_uhd": 58, "quality_rf_bd": 58, "quality_rf_dvd": 65, "audio_mode": "aac"},
-    "mixed":  {"quality_rf_uhd": 50, "quality_rf_bd": 52, "quality_rf_dvd": 60, "audio_mode": "copy,aac"},
+    "oled": {
+        "quality_rf_uhd": 48,
+        "quality_rf_bd": 50,
+        "quality_rf_dvd": 58,
+        "audio_mode": "copy,aac",
+    },
+    "led": {
+        "quality_rf_uhd": 50,
+        "quality_rf_bd": 52,
+        "quality_rf_dvd": 60,
+        "audio_mode": "copy,aac",
+    },
+    "tablet": {
+        "quality_rf_uhd": 55,
+        "quality_rf_bd": 55,
+        "quality_rf_dvd": 62,
+        "audio_mode": "aac",
+    },
+    "phone": {"quality_rf_uhd": 58, "quality_rf_bd": 58, "quality_rf_dvd": 65, "audio_mode": "aac"},
+    "mixed": {
+        "quality_rf_uhd": 50,
+        "quality_rf_bd": 52,
+        "quality_rf_dvd": 60,
+        "audio_mode": "copy,aac",
+    },
 }
 
 # Keys that are safe/useful to persist in config file
 _CONFIGURABLE_KEYS = {
-    "output_base", "rip_dir", "encode_dir", "tv_encode_dir", "log_dir",
-    "makemkv_bin", "handbrake_bin", "ffprobe_bin",
-    "min_title_length", "min_episode_length",
-    "encoder", "quality_rf", "encoder_preset", "encoder_tune",
-    "encoder_profile", "encoder_level", "hq_mode", "output_format",
-    "viewing_profile", "quality_rf_dvd", "quality_rf_bd", "quality_rf_uhd",
-    "audio_mode", "audio_lang",
+    "output_base",
+    "rip_dir",
+    "encode_dir",
+    "tv_encode_dir",
+    "log_dir",
+    "makemkv_bin",
+    "handbrake_bin",
+    "ffprobe_bin",
+    "min_title_length",
+    "min_episode_length",
+    "encoder",
+    "quality_rf",
+    "encoder_preset",
+    "encoder_tune",
+    "encoder_profile",
+    "encoder_level",
+    "hq_mode",
+    "output_format",
+    "viewing_profile",
+    "quality_rf_dvd",
+    "quality_rf_bd",
+    "quality_rf_uhd",
+    "audio_mode",
+    "audio_lang",
     "poll_interval",
-    "tmdb_api_key", "metadata_cache",
-    "jellyfin_url", "jellyfin_api_key",
+    "tmdb_api_key",
+    "metadata_cache",
+    "jellyfin_url",
+    "jellyfin_api_key",
+    "sync_enabled",
+    "sync_host",
+    "sync_user",
+    "sync_remote_path",
 }
 
 
 def _find_binary(name, mac_app_path=None):
     """Try to find a binary: check PATH first, then common macOS locations."""
     try:
-        result = subprocess.run(
-            ["which", name], capture_output=True, text=True, timeout=5
-        )
+        result = subprocess.run(["which", name], capture_output=True, text=True, timeout=5)
         if result.returncode == 0:
             return result.stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
@@ -138,8 +179,9 @@ def save_config(config_path=None):
     path = Path(config_path) if config_path else CONFIG_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    data = {k: CONFIG[k] for k in sorted(_CONFIGURABLE_KEYS)
-            if k in CONFIG and CONFIG[k] is not None}
+    data = {
+        k: CONFIG[k] for k in sorted(_CONFIGURABLE_KEYS) if k in CONFIG and CONFIG[k] is not None
+    }
     with open(path, "w") as f:
         json.dump(data, f, indent=2)
     return path
@@ -193,7 +235,7 @@ def run_setup(first_run=False):
     CONFIG["audio_mode"] = profile["audio_mode"]
     CONFIG["encoder"] = "vt_h265_10bit"
     CONFIG["quality_rf"] = profile["quality_rf_bd"]
-    CONFIG["encoder_preset"] = "quality"
+    CONFIG["encoder_preset"] = "balanced"
     CONFIG["hq_mode"] = False
 
     # 5. TMDb API key
@@ -218,6 +260,28 @@ def run_setup(first_run=False):
     else:
         jf_key = input("  Jellyfin API key (optional, Enter to skip): ").strip()
     CONFIG["jellyfin_api_key"] = jf_key
+
+    # 7. Rsync sync
+    print("\n  Rsync sync — push encoded files to remote media server after each rip")
+    current_host = CONFIG.get("sync_host", "")
+    sync_host = (
+        input(f"  Remote host [{current_host or 'e.g. andromeda'}]: ").strip() or current_host
+    )
+    CONFIG["sync_host"] = sync_host
+    if sync_host:
+        import os
+
+        current_user = CONFIG.get("sync_user", "") or os.environ.get("USER", "")
+        sync_user = input(f"  SSH user [{current_user}]: ").strip() or current_user
+        CONFIG["sync_user"] = sync_user
+        default_rpath = CONFIG.get("sync_remote_path", "/srv/media")
+        sync_rpath = input(f"  Remote media path [{default_rpath}]: ").strip() or default_rpath
+        CONFIG["sync_remote_path"] = sync_rpath
+        CONFIG["sync_enabled"] = True
+        print(f"  Sync enabled → {sync_user}@{sync_host}:{sync_rpath}")
+    else:
+        CONFIG["sync_enabled"] = False
+        print("  Sync disabled (no host configured).")
 
     path = save_config()
     print(f"\n  Config saved to {path}")

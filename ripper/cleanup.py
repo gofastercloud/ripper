@@ -36,13 +36,15 @@ def write_rip_manifest(rip_dir, files_info):
             continue
         state.log.info(f"  Hashing {fpath.name}...")
         h = hash_file(fpath)
-        entries.append({
-            "filename": fpath.name,
-            "size_bytes": fpath.stat().st_size,
-            "md5": h,
-            "episode": ep_num,
-            "ripped_at": datetime.now().isoformat(),
-        })
+        entries.append(
+            {
+                "filename": fpath.name,
+                "size_bytes": fpath.stat().st_size,
+                "md5": h,
+                "episode": ep_num,
+                "ripped_at": datetime.now().isoformat(),
+            }
+        )
 
     manifest = {
         "rip_dir": str(rip_dir),
@@ -76,9 +78,54 @@ def verify_rip_manifest(rip_dir):
             state.log.warning(f"  Size mismatch: {entry['filename']}")
             continue
         valid.append((fpath, entry.get("episode")))
-        state.log.info(f"  Verified: {entry['filename']} ({entry['size_bytes'] / (1024**3):.1f} GB)")
+        state.log.info(
+            f"  Verified: {entry['filename']} ({entry['size_bytes'] / (1024**3):.1f} GB)"
+        )
 
     return valid
+
+
+def _history_path():
+    cache_file = CONFIG.get("metadata_cache", "")
+    if cache_file:
+        return Path(cache_file).parent / "history.jsonl"
+    return Path(CONFIG.get("output_base", str(Path.home() / "Media"))) / "_cache" / "history.jsonl"
+
+
+def write_history_record(record: dict):
+    path = _history_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def show_history():
+    path = _history_path()
+    if not path.exists():
+        state.log.info("No rip history found.")
+        return
+    records = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    state.log.warning(f"Skipping corrupt history record: {e}")
+    if not records:
+        state.log.info("No rip history found.")
+        return
+    for r in records:
+        date = r.get("date", "")[:19].replace("T", " ")
+        title = r.get("title", "unknown")
+        year = r.get("year", "")
+        enc_gb = r.get("encoded_size_gb")
+        pct = r.get("compression_pct")
+        codec = r.get("video_codec") or ""
+        size_str = f"{enc_gb:.1f} GB" if enc_gb else ""
+        pct_str = f" -{pct}%" if pct else ""
+        state.log.info(f"{date}  {title} ({year})  {codec}  {size_str}{pct_str}")
 
 
 def cleanup_rips(rip_dir=None):
@@ -86,7 +133,7 @@ def cleanup_rips(rip_dir=None):
     if rip_dir:
         rip_dir = Path(rip_dir)
         if rip_dir.exists():
-            size_gb = sum(f.stat().st_size for f in rip_dir.rglob("*") if f.is_file()) / (1024 ** 3)
+            size_gb = sum(f.stat().st_size for f in rip_dir.rglob("*") if f.is_file()) / (1024**3)
             state.log.info(f"Cleaning up {rip_dir.name} ({size_gb:.1f} GB)...")
             shutil.rmtree(rip_dir, ignore_errors=True)
             state.log.info("  Done.")
@@ -98,7 +145,7 @@ def cleanup_rips(rip_dir=None):
         total = 0
         for d in sorted(rips_base.iterdir()):
             if d.is_dir():
-                size_gb = sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) / (1024 ** 3)
+                size_gb = sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) / (1024**3)
                 state.log.info(f"  {d.name}: {size_gb:.1f} GB")
                 total += size_gb
         if total == 0:
@@ -107,7 +154,7 @@ def cleanup_rips(rip_dir=None):
         state.log.info(f"\n  Total: {total:.1f} GB")
         if sys.stdin.isatty():
             confirm = input("  Delete all rips? [y/N]: ").strip().lower()
-            if confirm != 'y':
+            if confirm != "y":
                 state.log.info("  Skipped.")
                 return
         for d in rips_base.iterdir():
@@ -119,6 +166,7 @@ def cleanup_rips(rip_dir=None):
 # ============================================================================
 # LIBRARY REPAIR
 # ============================================================================
+
 
 def _parse_tmdb_id_from_nfo(nfo_path):
     """Extract the TMDb ID from a .nfo file."""
@@ -173,7 +221,9 @@ def repair_library():
             if not has_fanart:
                 missing.append("fanart")
 
-            state.console.print(f"  [yellow]FIX[/yellow] {folder.name}  (missing: {', '.join(missing)})")
+            state.console.print(
+                f"  [yellow]FIX[/yellow] {folder.name}  (missing: {', '.join(missing)})"
+            )
 
             meta = None
             if has_nfo:
@@ -202,7 +252,8 @@ def repair_library():
             if not has_nfo:
                 folder_label = sanitize_filename(
                     f"{meta.get('title', folder.name)} ({meta.get('year', '')})"
-                    if meta.get("year") else meta.get("title", folder.name)
+                    if meta.get("year")
+                    else meta.get("title", folder.name)
                 )
                 write_nfo(meta, folder, folder_label)
                 repaired = True
@@ -232,8 +283,9 @@ def repair_library():
                 show_missing.append("fanart")
 
             ep_missing_thumbs = []
-            season_dirs = sorted([d for d in folder.iterdir()
-                                  if d.is_dir() and d.name.startswith("Season")])
+            season_dirs = sorted(
+                [d for d in folder.iterdir() if d.is_dir() and d.name.startswith("Season")]
+            )
             for season_dir in season_dirs:
                 for mkv in sorted(season_dir.glob("*.mkv")):
                     thumb = mkv.with_name(mkv.stem + "-thumb.jpg")
@@ -245,9 +297,13 @@ def repair_library():
                 continue
 
             if show_missing:
-                state.console.print(f"  [yellow]FIX[/yellow] {folder.name}  (missing: {', '.join(show_missing)})")
+                state.console.print(
+                    f"  [yellow]FIX[/yellow] {folder.name}  (missing: {', '.join(show_missing)})"
+                )
             if ep_missing_thumbs:
-                state.console.print(f"  [yellow]FIX[/yellow] {folder.name}  ({len(ep_missing_thumbs)} episode thumbnail(s) missing)")
+                state.console.print(
+                    f"  [yellow]FIX[/yellow] {folder.name}  ({len(ep_missing_thumbs)} episode thumbnail(s) missing)"
+                )
 
             meta = None
             if has_nfo:
@@ -306,12 +362,16 @@ def repair_library():
                         except (urllib.error.URLError, OSError) as e:
                             state.console.print(f"        [red]FAIL[/red] {mkv.stem} thumb: {e}")
                     else:
-                        state.console.print(f"        [dim]SKIP[/dim] {mkv.stem} (no still on TMDb)")
+                        state.console.print(
+                            f"        [dim]SKIP[/dim] {mkv.stem} (no still on TMDb)"
+                        )
 
             if repaired:
                 stats["repaired"] += 1
     else:
         state.console.print(f"[dim]Shows directory not found: {shows_dir}[/dim]")
 
-    state.console.print(f"\n[bold]Summary:[/bold] {stats['scanned']} scanned, "
-                        f"{stats['repaired']} repaired, {stats['failed']} failed\n")
+    state.console.print(
+        f"\n[bold]Summary:[/bold] {stats['scanned']} scanned, "
+        f"{stats['repaired']} repaired, {stats['failed']} failed\n"
+    )
